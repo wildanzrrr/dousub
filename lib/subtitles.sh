@@ -112,3 +112,222 @@ subs_parse_srt() {
   fi
   printf '%s\n' "${out}"
 }
+
+# ---------------------------------------------------------------------------
+# Review validation
+# ---------------------------------------------------------------------------
+
+# Validation program. Inputs: $rev[0] (review), $job[0] (job record), $cfg
+# (thresholds), $video_state (ok|missing|nopath), $video_sha, $video_path and
+# $draft_state ("" when no draft was given, "missing", or its sha256).
+readonly _SUBS_JQ_VALIDATE='
+def err($cue; $field; $reason): {cue: $cue, field: $field, reason: $reason};
+def is_ms: type == "number" and . == floor and . >= 0;
+def norm: sub("^\\s+"; "") | sub("\\s+$"; "");
+def blank: (gsub("\\s"; "") | length) == 0;
+def placeholders: ["todo", "tbd", "...", "…", "???", "[translate]", "<target>", "translation", "xxx", ""];
+def is_placeholder: (norm | ascii_downcase) as $t | any(placeholders[]; . == $t);
+def num: if type == "string" then tonumber else . end;
+
+$job[0] as $j
+| $rev[0] as $r
+| ($cfg.cps_warn | num) as $cps_warn
+| ($cfg.cps_high | num) as $cps_high
+| ($cfg.min_cue_ms | num) as $min_cue
+| ($cfg.max_cue_ms | num) as $max_cue
+| $j.media.duration_ms as $dur
+| ["schema_version", "job_id", "video_sha256", "draft_sha256", "source", "target", "duration_ms", "review", "cues"] as $top
+| ["audio_checked", "frames_checked", "timing_checked", "unresolved"] as $review_required
+| ($review_required + ["no_dialogue", "reviewer", "notes"]) as $review_keys
+| ["start_ms", "end_ms", "source_text", "target_text"] as $cue_keys
+| if ($r | type) != "object" then
+    {ok: false, errors: [err(null; null; "review must be a JSON object")], warnings: []}
+  else
+    $r.review as $rr
+    | (($rr | type) == "object" and $rr.no_dialogue == true) as $no_dialogue
+    | $r.cues as $cues
+    | (($cues | type) == "array") as $cues_ok
+    | [
+        # 1. Structure: unknown and missing top-level fields, schema version.
+        ($r | keys_unsorted[] | select(IN($top[]) | not) | err(null; .; "unknown field")),
+        ($top[] | select(. as $k | $r | has($k) | not) | err(null; .; "missing field")),
+        (if ($r | has("schema_version")) and $r.schema_version != 1 then
+           err(null; "schema_version"; "must be 1 (got \($r.schema_version | tojson))") else empty end),
+
+        # 2. Identifiers must match the job record.
+        ([["job_id", $j.job_id], ["video_sha256", $j.input.sha256], ["draft_sha256", $j.draft_sha256],
+          ["source", $j.settings.source], ["target", $j.settings.target], ["duration_ms", $dur]][]
+         | .[0] as $f | .[1] as $want
+         | select($r | has($f)) | select($r[$f] != $want)
+         | err(null; $f; "does not match the job record (expected \($want | tojson), got \($r[$f] | tojson))")),
+
+        # 3. The input video and draft must be unchanged since transcription.
+        (if $video_state == "nopath" then err(null; "video_sha256"; "job record has no input video path")
+         elif $video_state == "missing" then err(null; "video_sha256"; "input video missing: \($video_path)")
+         elif $video_sha != $j.input.sha256 then
+           err(null; "video_sha256"; "input video changed since transcription: \($video_path)")
+         else empty end),
+        (if $draft_state == "" then empty
+         elif $draft_state == "missing" then err(null; "draft_sha256"; "draft file missing")
+         elif $draft_state != $j.draft_sha256 then err(null; "draft_sha256"; "draft changed since transcription")
+         else empty end),
+
+        # 4-5. Review block: known keys, required checks, unresolved issues.
+        (if ($r | has("review")) and ($rr | type) != "object" then err(null; "review"; "must be an object")
+         elif ($rr | type) == "object" then
+           ($rr | keys_unsorted[] | select(IN($review_keys[]) | not) | err(null; "review.\(.)"; "unknown field")),
+           ("audio_checked", "frames_checked", "timing_checked"
+            | select($rr[.] != true) | err(null; "review.\(.)"; "must be true")),
+           (if ($rr | has("unresolved") | not) then err(null; "review.unresolved"; "missing field")
+            elif ($rr.unresolved | type) != "array" then err(null; "review.unresolved"; "must be an array")
+            else $rr.unresolved[]
+              | err(null; "review.unresolved";
+                  if type == "object" then "unresolved issue at \(.at_ms // "?") ms: \(.reason // "no reason given")"
+                  else "unresolved issue: \(tojson)" end)
+            end),
+           (if ($rr | has("no_dialogue")) and ($rr.no_dialogue | type) != "boolean" then
+              err(null; "review.no_dialogue"; "must be true or false") else empty end),
+           ("reviewer", "notes"
+            | select(. as $k | $rr | has($k)) | select(($rr[.] | type) != "string")
+            | err(null; "review.\(.)"; "must be a string"))
+         else empty end),
+
+        # 6-8. Cues.
+        (if ($r | has("cues")) and ($cues_ok | not) then err(null; "cues"; "must be an array")
+         elif $cues_ok then
+           (if ($cues | length) == 0 and ($no_dialogue | not) then
+              err(null; "cues"; "no cues; a clip without dialogue needs review.no_dialogue set to true")
+            elif ($cues | length) > 0 and $no_dialogue then
+              err(null; "review.no_dialogue"; "no_dialogue is true but cues is not empty")
+            else empty end),
+           (range(0; $cues | length) as $i
+            | $cues[$i] as $q
+            | ($i + 1) as $n
+            | if ($q | type) != "object" then err($n; null; "cue must be an object")
+              else
+                ($q | keys_unsorted[] | select(IN($cue_keys[]) | not) | err($n; .; "unknown field")),
+                ($cue_keys[] | select(. as $k | $q | has($k) | not) | err($n; .; "missing field")),
+                ("start_ms", "end_ms"
+                 | select(. as $k | $q | has($k)) | select($q[.] | is_ms | not)
+                 | err($n; .; "must be a non-negative integer (got \($q[.] | tojson))")),
+                (if ($q.start_ms | is_ms) and ($q.end_ms | is_ms) then
+                   (if $q.end_ms <= $q.start_ms then
+                      err($n; "end_ms"; "end_ms (\($q.end_ms)) must be greater than start_ms (\($q.start_ms))")
+                    else empty end),
+                   (if ($dur | type) == "number" and $q.end_ms > $dur then
+                      err($n; "end_ms"; "ends at \($q.end_ms) ms, after the media duration of \($dur) ms")
+                    else empty end),
+                   (if $i > 0 then
+                      $cues[$i - 1] as $p
+                      | if ($p | type) == "object" and ($p.start_ms | is_ms) and ($p.end_ms | is_ms) then
+                          if $q.start_ms < $p.start_ms then
+                            err($n; "start_ms"; "out of order: starts at \($q.start_ms) ms, before cue \($i) (\($p.start_ms) ms)")
+                          elif $q.start_ms < $p.end_ms then
+                            err($n; "start_ms"; "overlaps cue \($i): starts at \($q.start_ms) ms, cue \($i) ends at \($p.end_ms) ms")
+                          else empty end
+                        else empty end
+                    else empty end)
+                 else empty end),
+                ("source_text", "target_text"
+                 | select(. as $k | $q | has($k))
+                 | if ($q[.] | type) != "string" then err($n; .; "must be a string")
+                   elif ($q[.] | blank) then err($n; .; "is blank")
+                   else empty end),
+                (if ($q.target_text | type) == "string" and ($q.target_text | blank | not) then
+                   if ($q.target_text | is_placeholder) then
+                     err($n; "target_text"; "placeholder translation \($q.target_text | norm | tojson)")
+                   elif ($q.source_text | type) == "string" and ($q.target_text | norm) == ($q.source_text | norm) then
+                     err($n; "target_text"; "identical to source_text (not translated)")
+                   else empty end
+                 else empty end)
+              end)
+         else empty end)
+      ] as $errors
+    | [
+        if $cues_ok then
+          range(0; $cues | length) as $i
+          | $cues[$i] as $q
+          | ($i + 1) as $n
+          | select(($q | type) == "object" and ($q.start_ms | is_ms) and ($q.end_ms | is_ms) and $q.end_ms > $q.start_ms)
+          | ($q.end_ms - $q.start_ms) as $d
+          | (if ($q.target_text | type) == "string" then
+               (($q.target_text | gsub("\\s"; "") | length) / ($d / 1000)) as $cps
+               | ($cps * 10 | round / 10) as $v
+               | if $cps > $cps_high then
+                   {cue: $n, kind: "cps", level: "high", value: $v,
+                    message: "\($v) characters per second (above \($cps_high))"}
+                 elif $cps > $cps_warn then
+                   {cue: $n, kind: "cps", level: "warn", value: $v,
+                    message: "\($v) characters per second (above \($cps_warn))"}
+                 else empty end
+             else empty end),
+            (if $d < $min_cue then
+               {cue: $n, kind: "short", level: "warn", value: $d,
+                message: "lasts \($d) ms (shorter than \($min_cue) ms)"}
+             elif $d > $max_cue then
+               {cue: $n, kind: "long", level: "warn", value: $d,
+                message: "lasts \($d) ms (longer than \($max_cue) ms)"}
+             else empty end)
+        else empty end
+      ] as $warnings
+    | {ok: ($errors | length == 0), errors: $errors, warnings: $warnings}
+  end
+'
+
+# _subs_invalid_json REASON: print a validation result with a single error.
+_subs_invalid_json() {
+  jq -cn --arg reason "$1" '{ok: false, errors: [{cue: null, field: null, reason: $reason}], warnings: []}'
+}
+
+# subs_validate_review REVIEW_FILE JOB_FILE [DRAFT_FILE]: check a reviewed.json
+# against its job record and every rule in docs/json-contract.md. Prints
+# {ok, errors: [{cue, field, reason}], warnings: [{cue, kind, level, value, message}]}
+# and returns 0 when ok, E_VALIDATION otherwise. Cue numbers are 1-based.
+# DRAFT_FILE, when given, must still hash to the job's draft_sha256.
+subs_validate_review() {
+  local review="${1:-}" job="${2:-}" draft="${3:-}"
+  [[ -n "${review}" && -n "${job}" ]] ||
+    die "${E_USAGE}" "usage: subs_validate_review REVIEW_FILE JOB_FILE [DRAFT_FILE]"
+  [[ -f "${job}" ]] || die "${E_NOT_FOUND}" "job record not found: ${job}"
+  jq -e 'type == "object"' <"${job}" >/dev/null 2>&1 || die "${E_INPUT}" "invalid job record: ${job}"
+  [[ -f "${review}" ]] || die "${E_NOT_FOUND}" "review file not found: ${review}"
+
+  local count
+  if ! count="$(jq -s length <"${review}" 2>/dev/null)" || [[ "${count}" != 1 ]]; then
+    _subs_invalid_json "invalid JSON: the review must be a single JSON document"
+    return "${E_VALIDATION}"
+  fi
+
+  local video_path video_state=ok video_sha=""
+  video_path="$(jq -r '.input.path // "" | tostring' <"${job}")"
+  if [[ -z "${video_path}" ]]; then
+    video_state=nopath
+  elif [[ -f "${video_path}" ]]; then
+    video_sha="$(sha256_file "${video_path}")" || exit "$?"
+  else
+    video_state=missing
+  fi
+
+  local draft_state=""
+  if [[ -n "${draft}" ]]; then
+    if [[ -f "${draft}" ]]; then
+      draft_state="$(sha256_file "${draft}")" || exit "$?"
+    else
+      draft_state=missing
+    fi
+  fi
+
+  local cfg_json="${DOUSUB_CFG_JSON:-}" result
+  [[ -n "${cfg_json}" ]] || cfg_json="${DOUSUB_DEFAULTS_JSON}"
+  result="$(jq -cn \
+    --slurpfile rev "${review}" \
+    --slurpfile job "${job}" \
+    --argjson cfg "$(jq -c --argjson d "${DOUSUB_DEFAULTS_JSON}" '$d * .' <<<"${cfg_json}")" \
+    --arg video_state "${video_state}" \
+    --arg video_sha "${video_sha}" \
+    --arg video_path "${video_path}" \
+    --arg draft_state "${draft_state}" \
+    "${_SUBS_JQ_VALIDATE}")" || die "${E_GENERAL}" "internal: review validation failed to run"
+  printf '%s\n' "${result}"
+  jq -e '.ok' <<<"${result}" >/dev/null || return "${E_VALIDATION}"
+}
