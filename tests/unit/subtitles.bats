@@ -618,6 +618,7 @@ assert_root_entries() {
 }
 
 @test "publish: a read-only output root is left untouched" {
+  [[ "${EUID}" -ne 0 ]] || skip "root ignores directory permissions"
   make_case
   local root="${CASE}/Output"
   mkdir -p "${root}"
