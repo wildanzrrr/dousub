@@ -444,6 +444,25 @@ install_symlink_atomic() {
   mv -Tf -- "${tmp}" "${link}"
 }
 
+# install_replace_dir STAGE DEST: move the complete directory STAGE to DEST.
+# An existing DEST is moved aside first and restored if the rename fails.
+install_replace_dir() {
+  local stage="$1" dest="$2" old
+  mkdir -p -- "$(dirname -- "${dest}")"
+  if [[ -e "${dest}" || -L "${dest}" ]]; then
+    old="${dest}.old.$$"
+    rm -rf -- "${old}"
+    mv -T -- "${dest}" "${old}" || die "${E_GENERAL}" "cannot move ${dest} aside"
+    if ! mv -T -- "${stage}" "${dest}"; then
+      mv -T -- "${old}" "${dest}"
+      die "${E_GENERAL}" "cannot move ${stage} to ${dest}"
+    fi
+    rm -rf -- "${old}"
+  else
+    mv -T -- "${stage}" "${dest}" || die "${E_GENERAL}" "cannot move ${stage} to ${dest}"
+  fi
+}
+
 # ---------------------------------------------------------------------------
 # whisper.cpp engine
 # ---------------------------------------------------------------------------
@@ -518,8 +537,7 @@ install_build_whisper() {
     rm -rf -- "${stage}"
     die "${E_DEPENDENCY}" "the built whisper-cli does not run once its build directory is removed"
   fi
-  rm -rf -- "${dest}"
-  mv -T -- "${stage}" "${dest}"
+  install_replace_dir "${stage}" "${dest}"
   log_info "installed whisper-cli $(install_whisper_version "${dest}/whisper-cli") in ${dest}"
 }
 
@@ -683,6 +701,110 @@ install_model_step() {
 }
 
 # ---------------------------------------------------------------------------
+# Per-user application install
+# ---------------------------------------------------------------------------
+
+install_app_root() { printf '%s/app\n' "$(config_data_dir)"; }
+install_current_link() { printf '%s/current\n' "$(config_data_dir)"; }
+install_stage_dir() { printf '%s/%s.new\n' "$(install_app_root)" "$1"; }
+
+# install_app_stage VERSION: copy the release into $DATA/app/<v>.new and
+# check that its bin/dousub reports VERSION. A failure removes the stage.
+install_app_stage() {
+  local version="$1" stage item out
+  stage="$(install_stage_dir "${version}")"
+  rm -rf -- "${stage}"
+  mkdir -p -- "${stage}"
+  for item in "${INSTALL_APP_PATHS[@]}"; do
+    [[ -e "${DOUSUB_ROOT}/${item}" ]] || continue
+    cp -R -- "${DOUSUB_ROOT}/${item}" "${stage}/" || {
+      rm -rf -- "${stage}"
+      die "${E_GENERAL}" "could not copy ${item} into ${stage}"
+    }
+  done
+  if ! out="$("${stage}/bin/dousub" --version 2>&1)" || [[ "${out}" != "dousub ${version}" ]]; then
+    rm -rf -- "${stage}"
+    die "${E_DEPENDENCY}" "the new dousub ${version} does not run (got: ${out:-nothing}); the current installation is unchanged"
+  fi
+}
+
+# install_launcher: ~/.local/bin/dousub -> $DATA/current/bin/dousub.
+install_launcher() {
+  local launcher
+  launcher="$(install_bin_dir)/dousub"
+  if [[ -e "${launcher}" && ! -L "${launcher}" ]]; then
+    die "${E_STATE}" "${launcher} exists and is not a symlink; move it away and rerun the installer"
+  fi
+  install_symlink_atomic "$(install_current_link)/bin/dousub" "${launcher}"
+}
+
+# install_settings: create an empty user settings file only when missing.
+install_settings() {
+  local file
+  file="$(config_user_settings_file)"
+  [[ -e "${file}" ]] && return 0
+  printf '{}\n' | atomic_write "${file}"
+}
+
+# install_path_hint: print the PATH line when the launcher dir is not on PATH.
+# Shell startup files are never edited.
+install_path_hint() {
+  local bin_dir line
+  bin_dir="$(install_bin_dir)"
+  case ":${PATH}:" in
+    *":${bin_dir}:"*) return 0 ;;
+  esac
+  if [[ "${bin_dir}" == "${HOME}/.local/bin" ]]; then
+    # shellcheck disable=SC2016  # the literal line is meant for the user's shell rc file
+    line='export PATH="$HOME/.local/bin:$PATH"'
+  else
+    line="export PATH=$(printf '%q' "${bin_dir}"):\"\$PATH\""
+  fi
+  printf '%s is not on your PATH. Add this line to ~/.profile or ~/.bashrc:\n  %s\n' "${bin_dir}" "${line}"
+}
+
+# install_app_step: stage, verify and promote the app, then switch
+# `current` and the launcher. Until the switch the previous version stays
+# in use, so a failed update leaves it working.
+install_app_step() {
+  local version stage
+  version="$(<"${DOUSUB_ROOT}/VERSION")"
+  install_app_stage "${version}"
+  stage="$(install_stage_dir "${version}")"
+  install_replace_dir "${stage}" "$(install_app_root)/${version}"
+  install_symlink_atomic "app/${version}" "$(install_current_link)"
+  install_launcher
+  install_settings
+  log_info "dousub ${version} is installed"
+}
+
+# install_space_preflight: fail early, before the build, when the data dir
+# cannot hold the model download.
+install_space_preflight() {
+  local need=64 name model
+  if ((!INSTALL_OPT_SKIP_MODEL)) && [[ -z "${INSTALL_OPT_MODEL_FILE}" ]]; then
+    name="$(install_manifest .model.name)"
+    model="$(install_models_dir)/${name}"
+    if [[ ! -f "${model}" ]]; then
+      need="$(install_manifest .min_free_mb.data)"
+    fi
+  fi
+  install_check_space "$(config_data_dir)" "${need}" "program files and the model"
+}
+
+# install_user_steps: everything after the APT step, run under a lock.
+install_user_steps() {
+  install_space_preflight
+  install_engine_step
+  install_model_step
+  install_app_step
+  printf 'dousub %s installed for %s\n' "$(<"${DOUSUB_ROOT}/VERSION")" "$(id -un 2>/dev/null || echo "this user")"
+  printf '  launcher: %s/dousub\n  data: %s\n  settings: %s\n' \
+    "$(install_bin_dir)" "$(config_data_dir)" "$(config_user_settings_file)"
+  install_path_hint
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -704,6 +826,6 @@ install_main() {
     return 0
   fi
   require_cmd jq curl sha256sum tar gzip flock
-  install_engine_step
-  install_model_step
+  mkdir -p -- "$(config_data_dir)"
+  with_lock "$(config_data_dir)/.install.lock" install_user_steps
 }
