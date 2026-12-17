@@ -59,7 +59,7 @@ file. Output locations come from the job record.
 4. A check (`audio_checked`, `frames_checked`, `timing_checked`) is not `true`.
 5. `unresolved` is not empty.
 6. A text is blank, a translation is a placeholder (`TODO`, `TBD`, `...`, `???`,
-   `[translate]`, `<target>`) or identical to the source text.
+   `[translate]`, `<target>`, `translation`, `xxx`, `…`) or identical to the source text.
 7. A time is not a non-negative integer, `end_ms <= start_ms`, cues are out of order or
    overlap, or a cue ends after `duration_ms`.
 8. `cues` is empty without `review.no_dialogue: true`.

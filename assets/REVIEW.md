@@ -181,7 +181,7 @@ dousub rejects the review, and leaves any existing output untouched, when:
 4. `audio_checked`, `frames_checked` or `timing_checked` is not `true`.
 5. `unresolved` is not empty.
 6. A `source_text` or `target_text` is blank, or a translation is a placeholder (`TODO`, `TBD`,
-   `...`, `???`, `[translate]`, `<target>`) or identical to the source text.
+   `...`, `???`, `[translate]`, `<target>`, `translation`, `xxx`, `…`) or identical to the source text.
 7. A time is not a non-negative integer, `end_ms <= start_ms`, cues are out of order or
    overlap, or a cue ends after `duration_ms`.
 8. `cues` is empty without `"no_dialogue": true`.
