@@ -780,14 +780,33 @@ install_hermes_skill() {
   printf 'Hermes skill installed: %s\n' "${dest}"
 }
 
-# install_app_step: stage, verify and promote the app, then switch
-# `current` and the launcher. Until the switch the previous version stays
-# in use, so a failed update leaves it working.
+# install_app_doctor STAGE: run the staged version's `dousub doctor`
+# (with --smoke unless --skip-model) before anything is switched.
+install_app_doctor() {
+  local stage="$1"
+  local -a args=(doctor)
+  ((INSTALL_OPT_SKIP_MODEL)) || args+=(--smoke)
+  log_info "checking the new installation: dousub ${args[*]}"
+  if "${stage}/bin/dousub" "${args[@]}" >&2; then
+    return 0
+  fi
+  if ((INSTALL_OPT_SKIP_MODEL)); then
+    log_warn "dousub doctor reported problems; expected without a model (--skip-model)"
+    return 0
+  fi
+  rm -rf -- "${stage}"
+  die "${E_DEPENDENCY}" "dousub ${args[*]} failed for the new installation; the current installation is unchanged"
+}
+
+# install_app_step: stage, verify (version, doctor) and promote the app,
+# then switch `current` and the launcher. Until the switch the previous
+# version stays in use, so a failed update leaves it working.
 install_app_step() {
   local version stage
   version="$(<"${DOUSUB_ROOT}/VERSION")"
   install_app_stage "${version}"
   stage="$(install_stage_dir "${version}")"
+  install_app_doctor "${stage}"
   install_replace_dir "${stage}" "$(install_app_root)/${version}"
   install_symlink_atomic "app/${version}" "$(install_current_link)"
   install_launcher
