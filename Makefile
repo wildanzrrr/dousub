@@ -41,7 +41,7 @@ dist: ## Build dist/dousub-<version>.tar.gz and its .sha256
 	@rm -rf "$(DIST_DIR)/$(DIST_NAME)" "$(DIST_DIR)/$(DIST_NAME).tar.gz"
 	@mkdir -p "$(DIST_DIR)/$(DIST_NAME)"
 	@cp -R $(DIST_PATHS) "$(DIST_DIR)/$(DIST_NAME)/"
-	@tar -C $(DIST_DIR) -czf "$(DIST_DIR)/$(DIST_NAME).tar.gz" "$(DIST_NAME)"
+	@COPYFILE_DISABLE=1 tar --no-xattrs -C $(DIST_DIR) -czf "$(DIST_DIR)/$(DIST_NAME).tar.gz" "$(DIST_NAME)"
 	@rm -rf "$(DIST_DIR)/$(DIST_NAME)"
 	@cd $(DIST_DIR) && { command -v sha256sum >/dev/null && sha256sum "$(DIST_NAME).tar.gz" || shasum -a 256 "$(DIST_NAME).tar.gz"; } > "$(DIST_NAME).tar.gz.sha256"
 	@echo "dist: $(DIST_DIR)/$(DIST_NAME).tar.gz"
