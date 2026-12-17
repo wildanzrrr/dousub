@@ -28,7 +28,7 @@ The same file name with different content gets a different job. If two jobs woul
 | `state` | `QUEUED`, `TRANSCRIBING`, `PENDING_REVIEW`, `PREPARED`, `COMPLETED`, `NEEDS_ATTENTION` or `FAILED` |
 | `created_at`, `updated_at` | ISO-8601 UTC |
 | `input` | `{path, name, stem, sha256, size_bytes}`. `path` is absolute. |
-| `media` | `{duration_ms, audio_stream_index, audio_start_ms, video_start_ms, offset_ms}` |
+| `media` | `{duration_ms, audio_stream_index, audio_ordinal, audio_start_ms, video_start_ms, format_start_ms, offset_ms}`. `null` until the probe stage succeeds. |
 | `settings` | `{source, target, model, model_sha256, engine_version}` |
 | `draft_sha256` | Byte digest of `draft.json` as written |
 | `review_sha256` | Byte digest of the accepted `reviewed.json` (set by `review submit`) |
@@ -170,7 +170,11 @@ or by finalize picking up `Review/<job_id>/reviewed.json`. **dousub never takes 
   "workspace": "/srv/subs",
   "counts": {"QUEUED": 0, "TRANSCRIBING": 0, "PENDING_REVIEW": 2, "PREPARED": 1, "COMPLETED": 4, "NEEDS_ATTENTION": 0, "FAILED": 0},
   "jobs": [
-    {"job_id": "…", "state": "PENDING_REVIEW", "media_name": "…", "output_name": "…", "updated_at": "…", "error": null, "recovery": null, "has_review": false}
+    {"job_id": "…", "state": "PENDING_REVIEW", "media_name": "…", "output_name": "…", "updated_at": "…", "error": null, "recovery": null, "has_review": false, "interrupted": false}
   ]
 }
 ```
+
+- `counts` covers every job, even when `--state` filters `jobs`.
+- `has_review` is true when `reviewed.json` exists in the job folder or in `Review/<job_id>/`.
+- `interrupted` is true for a `TRANSCRIBING` job that no process holds the work lock for. `dousub retry JOB_ID` or the next `batch` resumes it.
