@@ -332,6 +332,19 @@ review_extract_contact() {
     -frames:v 1 -q:v 4 -update 1 "file:$4" && [[ -s "$4" ]]
 }
 
+# review_asr_snippet WAV PREFIX SOURCE: re-transcribe one cue's audio snippet
+# independently (no prompt, no surrounding context) and print the text, or
+# nothing when whisper fails. Lets reviewers that cannot listen to audio
+# cross-check the draft against a second recognition pass.
+review_asr_snippet() {
+  local wav="$1" prefix="$2" src="$3" text
+  (transcribe_run "${wav}" "${prefix}" "${src}" "$(cfg model)" "$(cfg threads)" "") >/dev/null 2>&1 || return 0
+  text="$(jq -r '[.transcription[]?.text // empty | gsub("^\\s+|\\s+$"; "")] | map(select(. != "")) | join(" ")' \
+    "${prefix}.json" 2>/dev/null)" || text=""
+  rm -f -- "${prefix}.json" "${prefix}.srt"
+  printf '%s\n' "${text}"
+}
+
 # _review_evidence_build WS ID STAGING FPS: write every evidence file and
 # index.json into STAGING. Runs in a subshell; the caller cleans up on failure.
 _review_evidence_build() {
@@ -344,8 +357,10 @@ _review_evidence_build() {
   has_audio="$(jq -r 'if .media.audio_stream_index == null then 0 else 1 end' "${job}")" || return
   is_uint "${dur}" || dur=0
 
-  local -a frames=() audios=()
-  local n=0 start end mid from to name contact=""
+  local -a frames=() audios=() asrs=()
+  local n=0 start end mid from to name contact="" asr src
+  asr="$(cfg evidence_asr)"
+  src="$(jq -r '.settings.source // "zh"' "${job}")" || return
   while read -r start end; do
     n=$((n + 1))
     name="$(printf 'cue-%03d' "${n}")"
@@ -362,7 +377,13 @@ _review_evidence_build() {
     ((dur > 0 && to > dur)) && to="${dur}"
     if ((has_audio)) && ((to > from)) && review_extract_audio "${video}" "${from}" "${to}" "${staging}/${name}.wav"; then
       audios+=("${name}.wav")
+      if [[ "${asr}" == true ]]; then
+        asrs+=("$(review_asr_snippet "${staging}/${name}.wav" "${staging}/.${name}.asr" "${src}")")
+      else
+        asrs+=("")
+      fi
     else
+      asrs+=("")
       ((has_audio)) && log_warn "job ${id}: no audio snippet for cue ${n}"
       rm -f -- "${staging}/${name}.wav"
       audios+=("")
@@ -376,10 +397,12 @@ _review_evidence_build() {
     rm -f -- "${staging}/contact.jpg"
   fi
 
-  local frames_json audios_json
+  local frames_json audios_json asrs_json
   frames_json="$(jq -cn '$ARGS.positional' --args "${frames[@]}")" || return
+  asrs_json="$(jq -cn '$ARGS.positional' --args "${asrs[@]}")" || return
   audios_json="$(jq -cn '$ARGS.positional' --args "${audios[@]}")" || return
   jq --slurpfile job "${job}" --argjson frames "${frames_json}" --argjson audios "${audios_json}" \
+    --argjson asrs "${asrs_json}" --arg asr_enabled "${asr}" \
     --arg contact "${contact}" --argjson v "${DOUSUB_SCHEMA_VERSION}" '
     def opt: if . == null or . == "" then null else . end;
     {
@@ -391,7 +414,9 @@ _review_evidence_build() {
       cues: [.cues | to_entries[]
              | {n: (.key + 1), start_ms: .value.start_ms, end_ms: .value.end_ms,
                 source_text: .value.source_text,
-                frame: ($frames[.key] | opt), audio: ($audios[.key] | opt)}]
+                frame: ($frames[.key] | opt), audio: ($audios[.key] | opt),
+                asr_text: (if $asr_enabled == "true" and ($audios[.key] | opt) != null
+                           then ($asrs[.key] // "") else null end)}]
     }' "${draft}" >"${staging}/index.json" || return
   chmod 0755 -- "${staging}" && chmod 0644 -- "${staging}"/*
 }
@@ -457,7 +482,7 @@ Extract review evidence into the job directory (.dousub/jobs/<job_id>/evidence/)
   cue-NNN.jpg   one frame at the middle of each draft cue (max 720 px)
   cue-NNN.wav   the audio of each cue +/- 300 ms, mono 16 kHz
   contact.jpg   a contact sheet of the whole video (evidence_fps frames/second)
-  index.json    {job_id, cues: [{n, start_ms, end_ms, source_text, frame, audio}],
+  index.json    {job_id, cues: [{n, start_ms, end_ms, source_text, frame, audio, asr_text}],
                  contact_sheet}; file names are relative to the evidence dir
 
 Existing evidence for the same draft is reused unless --force is given.

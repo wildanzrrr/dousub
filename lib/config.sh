@@ -26,6 +26,7 @@ readonly DOUSUB_DEFAULTS_JSON='{
   "min_cue_ms": 700,
   "max_cue_ms": 7000,
   "evidence_fps": 1,
+  "evidence_asr": true,
   "initial_prompt": "",
   "zh_initial_prompt": "以下是普通话的句子。"
 }'
