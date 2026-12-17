@@ -86,3 +86,64 @@ model_hashes() {
   run jobs_model_sha256 ""
   [ "$status" -eq "${E_DEPENDENCY}" ]
 }
+
+# ---------------------------------------------------------------------------
+# jobs_discover
+# ---------------------------------------------------------------------------
+
+# discover DIR: print discovered paths relative to DIR, one per line, with
+# newlines inside names shown as '\n'.
+discover() {
+  local -a found=()
+  mapfile -d '' found < <(jobs_discover "$1")
+  local f
+  for f in "${found[@]}"; do
+    f="${f#"$1"/}"
+    printf '%s\n' "${f//$'\n'/\\n}"
+  done
+}
+
+@test "jobs_discover finds supported files recursively in a stable order" {
+  local d="${T}/in"
+  mkdir -p "${d}/sub dir/深" "${d}/b"
+  touch "${d}/b/z.mp4" "${d}/a clip 抽奖.MOV" "${d}/sub dir/深/x.mkv" "${d}/w.webm" \
+    "${d}/notes.txt" "${d}/clip.avi" "${d}/.hidden.mp4"
+  run discover "${d}"
+  [ "$status" -eq 0 ]
+  [ "${#lines[@]}" -eq 4 ]
+  [ "${lines[0]}" = "a clip 抽奖.MOV" ]
+  [ "${lines[1]}" = "b/z.mp4" ]
+  [ "${lines[2]}" = "sub dir/深/x.mkv" ]
+  [ "${lines[3]}" = "w.webm" ]
+}
+
+@test "jobs_discover skips Review, Output, .dousub and hidden folders" {
+  make_workspace "${T}/ws"
+  local w="${T}/ws"
+  mkdir -p "${w}/Input/Output" "${w}/Review/abc" "${w}/Output/x" "${w}/.cache" "${w}/Input/.trash"
+  touch "${w}/Input/keep.mp4" "${w}/Input/Output/no.mp4" "${w}/Review/abc/video.mp4" \
+    "${w}/Output/x/no.mp4" "${w}/.cache/no.mp4" "${w}/Input/.trash/no.mp4" "${w}/.dousub/no.mp4"
+  run discover "${w}"
+  [ "$status" -eq 0 ]
+  [ "$output" = "Input/keep.mp4" ]
+}
+
+@test "jobs_discover keeps names with newlines intact" {
+  local d="${T}/nl"
+  mkdir -p "${d}"
+  touch "${d}/line"$'\n'"break.mp4" "${d}/plain.mp4"
+  local -a found=()
+  mapfile -d '' found < <(jobs_discover "${d}")
+  [ "${#found[@]}" -eq 2 ]
+  [ "${found[0]}" = "${d}/line"$'\n'"break.mp4" ]
+  [ -f "${found[0]}" ]
+}
+
+@test "jobs_discover: empty folder prints nothing, missing folder is E_NOT_FOUND" {
+  mkdir -p "${T}/empty"
+  run discover "${T}/empty"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  run jobs_discover "${T}/missing"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+}
