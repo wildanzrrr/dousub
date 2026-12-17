@@ -1,0 +1,19 @@
+# Test image: Debian 13 with dousub's runtime and test dependencies.
+# Used by `make docker-test` and `make e2e`. Not needed at runtime.
+FROM debian:trixie-slim
+
+ENV DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      bash coreutils findutils grep sed gawk util-linux ca-certificates curl tar gzip \
+      jq ffmpeg make git shellcheck bats sudo xz-utils \
+ && rm -rf /var/lib/apt/lists/*
+
+# Unprivileged user with passwordless sudo, as on a typical server account.
+RUN useradd --create-home --shell /bin/bash tester \
+ && echo 'tester ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/tester \
+ && chmod 0440 /etc/sudoers.d/tester
+
+USER tester
+WORKDIR /home/tester/dousub
