@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wildanzrrr/dousub/assets/schema/review.schema.json",
+  "title": "dousub review (schema_version 1)",
+  "description": "reviewed.json written by the reviewing agent. Identifiers and digests must be copied verbatim from request.json. dousub never accepts file paths from this document.",
+  "type": "object",
+  "required": ["schema_version", "job_id", "video_sha256", "draft_sha256", "source", "target", "duration_ms", "review", "cues"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "job_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"},
+    "video_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "draft_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "source": {"type": "string"},
+    "target": {"type": "string"},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "review": {
+      "type": "object",
+      "required": ["audio_checked", "frames_checked", "timing_checked", "unresolved"],
+      "additionalProperties": false,
+      "properties": {
+        "audio_checked": {"const": true},
+        "frames_checked": {"const": true},
+        "timing_checked": {"const": true},
+        "no_dialogue": {"type": "boolean", "description": "true only when the clip has no dialogue; then cues must be empty"},
+        "reviewer": {"type": "string", "description": "free-text reviewer name, e.g. hermes-agent"},
+        "notes": {"type": "string"},
+        "unresolved": {
+          "type": "array",
+          "description": "Must be empty to publish. Each entry names a timestamp and reason.",
+          "items": {
+            "type": "object",
+            "required": ["at_ms", "reason"],
+            "properties": {
+              "at_ms": {"type": "integer", "minimum": 0},
+              "reason": {"type": "string", "minLength": 1}
+            }
+          }
+        }
+      }
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["start_ms", "end_ms", "source_text", "target_text"],
+        "additionalProperties": false,
+        "properties": {
+          "start_ms": {"type": "integer", "minimum": 0},
+          "end_ms": {"type": "integer", "minimum": 1},
+          "source_text": {"type": "string", "minLength": 1},
+          "target_text": {"type": "string", "minLength": 1}
+        }
+      }
+    }
+  }
+}

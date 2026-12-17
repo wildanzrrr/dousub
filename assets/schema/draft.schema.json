@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/wildanzrrr/dousub/assets/schema/draft.schema.json",
+  "title": "dousub draft (schema_version 1)",
+  "description": "Timed transcript produced by dousub from whisper.cpp output. Translations start empty. The draft never contains its own digest; the digest lives in job.json and request.json.",
+  "type": "object",
+  "required": ["schema_version", "job_id", "video_sha256", "source", "target", "duration_ms", "cues"],
+  "additionalProperties": true,
+  "properties": {
+    "schema_version": {"const": 1},
+    "job_id": {"type": "string", "pattern": "^[a-f0-9]{16}$"},
+    "video_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+    "media_name": {"type": "string"},
+    "source": {"type": "string", "pattern": "^[a-z]{2,3}$"},
+    "target": {"type": "string", "pattern": "^[a-z]{2,3}$"},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "engine": {
+      "type": "object",
+      "properties": {
+        "name": {"type": "string"},
+        "version": {"type": "string"},
+        "model": {"type": "string"},
+        "model_sha256": {"type": "string"}
+      }
+    },
+    "flags": {
+      "type": "object",
+      "properties": {
+        "empty_result": {"type": "boolean"}
+      }
+    },
+    "cues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["start_ms", "end_ms", "source_text", "target_text"],
+        "properties": {
+          "start_ms": {"type": "integer", "minimum": 0},
+          "end_ms": {"type": "integer", "minimum": 1},
+          "source_text": {"type": "string"},
+          "target_text": {"const": ""}
+        }
+      }
+    }
+  }
+}
