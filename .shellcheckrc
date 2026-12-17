@@ -1,0 +1,5 @@
+# Libraries are sourced from bin/dousub; follow sources relative to the script.
+source-path=SCRIPTDIR
+source-path=SCRIPTDIR/..
+external-sources=true
+enable=check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions

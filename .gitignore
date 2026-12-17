@@ -1,0 +1,27 @@
+# Workspaces and generated data
+/workspace/
+/Input/
+/Output/
+/Review/
+.dousub/
+/dist/
+/build/
+*.wav
+*.tmp
+*.part
+
+# Models and media never belong in the repo
+*.bin
+*.mp4
+*.mov
+*.mkv
+*.webm
+!tests/fixtures/**/*.mp4
+
+# Local tooling
+.DS_Store
+.env
+.env.*
+.claude/settings.local.json
+.vscode/
+.idea/
