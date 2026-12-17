@@ -94,3 +94,41 @@ transcribe_run() {
   fi
   [[ -f "${prefix}.srt" ]] || die "${E_GENERAL}" "whisper-cli wrote no SRT to ${prefix}.srt: ${tail_lines:-no output}"
 }
+
+# transcribe_normalize RAW_JSON OFFSET_MS DURATION_MS: print a JSON array of
+# cues {start_ms, end_ms, source_text, target_text: ""} from a whisper.cpp
+# -ojf file. Timestamps are shifted by OFFSET_MS onto the video timeline,
+# sorted, clamped to DURATION_MS and made non-overlapping. Empty text and pure
+# Whisper markers ([BLANK_AUDIO], [MUSIC], (音乐), ♪) are dropped.
+transcribe_normalize() {
+  local raw="$1" offset="$2" duration="$3"
+  [[ -f "${raw}" ]] || die "${E_NOT_FOUND}" "raw transcript not found: ${raw}"
+  is_uint "${offset}" || die "${E_USAGE}" "invalid offset_ms: ${offset}"
+  is_uint "${duration}" || die "${E_USAGE}" "invalid duration_ms: ${duration}"
+  jq -e '.transcription | type == "array"' "${raw}" >/dev/null 2>&1 ||
+    die "${E_INPUT}" "invalid whisper transcript (no transcription array): ${raw}"
+  jq -c --argjson off "${offset}" --argjson dur "${duration}" '
+    def trim: gsub("^[\\s　 ]+|[\\s　 ]+$"; "");
+    # special tokens such as [_BEG_] or [_TT_150] never belong in the text
+    def clean: gsub("\\[_[A-Za-z0-9_]*\\]"; "") | trim;
+    def is_marker:
+      gsub("\\[[^\\]]*\\]|\\([^)]*\\)|（[^）]*）|【[^】]*】|[♪♫\\s　 ]"; "") == "";
+    [ .transcription[]
+      | select((.offsets.from | type) == "number" and (.offsets.to | type) == "number")
+      | {start_ms: ((.offsets.from | round) + $off),
+         end_ms: ((.offsets.to | round) + $off),
+         source_text: ((.text // "") | tostring | clean)}
+      | select(.source_text != "" and (.source_text | is_marker | not))
+      | select(.start_ms < $dur)
+      | .end_ms = ([.end_ms, $dur] | min)
+      | select(.end_ms > .start_ms) ]
+    | sort_by(.start_ms, .end_ms)
+    | . as $c
+    | [ range(0; $c | length) as $i
+        | $c[$i]
+        | if $i + 1 < ($c | length) and .end_ms > $c[$i + 1].start_ms
+          then .end_ms = $c[$i + 1].start_ms else . end
+        | select(.end_ms > .start_ms)
+        | . + {target_text: ""} ]
+  ' "${raw}"
+}

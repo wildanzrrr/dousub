@@ -163,3 +163,88 @@ seg() {
   run transcribe_run "${WAV}" "${T}/raw" "zh; rm" "${DOUSUB_MODEL}"
   [ "$status" -eq "${E_USAGE}" ]
 }
+
+# ---------------------------------------------------------------------------
+# transcribe_normalize
+# ---------------------------------------------------------------------------
+
+@test "transcribe_normalize converts the real whisper.cpp sample" {
+  run transcribe_normalize "$(fixture whisper/real-sample.json)" 0 24660
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '.' <<<"$output")" = '[{"start_ms":0,"end_ms":3300,"source_text":"大师,还记得我们,你给我下毒了","target_text":""}]' ]
+}
+
+@test "transcribe_normalize adds the offset and trims text" {
+  raw_json "${T}/r.json" "[$(seg 100 900 '  你好  '), $(seg 1000 2000 $'　再见\n')]"
+  run transcribe_normalize "${T}/r.json" 1436 10000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[1536,2336,"你好"],[2436,3436,"再见"]]' ]
+}
+
+@test "transcribe_normalize drops empty text and pure Whisper markers" {
+  raw_json "${T}/r.json" "[
+    $(seg 0 500 '[BLANK_AUDIO]'), $(seg 500 900 ' [MUSIC] '), $(seg 900 1200 '(音乐)'),
+    $(seg 1200 1500 '（笑）'), $(seg 1500 1800 '[_BEG_]'), $(seg 1800 2000 '♪ ♪'),
+    $(seg 2000 2200 '   '), $(seg 2200 2400 ''), $(seg 2400 3000 '[_BEG_]大师(笑)')
+  ]"
+  run transcribe_normalize "${T}/r.json" 0 10000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | .source_text]' <<<"$output")" = '["大师(笑)"]' ]
+}
+
+@test "transcribe_normalize sorts and removes overlaps" {
+  raw_json "${T}/r.json" "[$(seg 3000 4000 'c'), $(seg 0 2500 'a'), $(seg 2000 3500 'b')]"
+  run transcribe_normalize "${T}/r.json" 0 10000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[0,2000,"a"],[2000,3000,"b"],[3000,4000,"c"]]' ]
+}
+
+@test "transcribe_normalize drops a cue left empty by an overlap" {
+  raw_json "${T}/r.json" "[$(seg 1000 2000 'first'), $(seg 1000 3000 'second')]"
+  run transcribe_normalize "${T}/r.json" 0 10000
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[1000,3000,"second"]]' ]
+}
+
+@test "transcribe_normalize clamps to the duration and drops cues beyond it" {
+  raw_json "${T}/r.json" "[$(seg 1000 2500 'in'), $(seg 2500 4000 'edge'), $(seg 3000 3500 'after'), $(seg 1800 1800 'zero')]"
+  run transcribe_normalize "${T}/r.json" 0 3000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[1000,2500,"in"],[2500,3000,"edge"]]' ]
+  jq -e 'all(.end_ms > .start_ms and .end_ms <= 3000)' <<<"$output"
+}
+
+@test "transcribe_normalize: the offset can push cues past the end" {
+  raw_json "${T}/r.json" "[$(seg 0 1000 'a'), $(seg 1500 2500 'b')]"
+  run transcribe_normalize "${T}/r.json" 1500 3000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[1500,2500,"a"]]' ]
+}
+
+@test "transcribe_normalize: empty transcription gives []" {
+  raw_json "${T}/r.json" '[]'
+  run transcribe_normalize "${T}/r.json" 0 3000
+  [ "$status" -eq 0 ]
+  [ "$output" = '[]' ]
+}
+
+@test "transcribe_normalize: invalid input and arguments" {
+  printf 'not json' >"${T}/bad.json"
+  run transcribe_normalize "${T}/bad.json" 0 3000
+  [ "$status" -eq "${E_INPUT}" ]
+  printf '{"result":{}}' >"${T}/nokey.json"
+  run transcribe_normalize "${T}/nokey.json" 0 3000
+  [ "$status" -eq "${E_INPUT}" ]
+  run transcribe_normalize "${T}/missing.json" 0 3000
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+  raw_json "${T}/r.json" '[]'
+  run transcribe_normalize "${T}/r.json" -5 3000
+  [ "$status" -eq "${E_USAGE}" ]
+  run transcribe_normalize "${T}/r.json" 0 abc
+  [ "$status" -eq "${E_USAGE}" ]
+}
+
+@test "transcribe_normalize works on mock whisper output" {
+  transcribe_run "${WAV}" "${T}/raw" zh "${DOUSUB_MODEL}"
+  run transcribe_normalize "${T}/raw.json" 5080 24660
+  [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[5080,7050,"大师，还记得我吗？"],[7180,9280,"你给我下毒了！"]]' ]
+}
