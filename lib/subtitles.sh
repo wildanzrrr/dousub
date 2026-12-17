@@ -331,3 +331,28 @@ subs_validate_review() {
   printf '%s\n' "${result}"
   jq -e '.ok' <<<"${result}" >/dev/null || return "${E_VALIDATION}"
 }
+
+# ---------------------------------------------------------------------------
+# Output naming
+# ---------------------------------------------------------------------------
+
+# subs_output_name_valid NAME: succeed if NAME is a safe single path
+# component (not empty, no '/', not '.' or '..', no leading dot, no control
+# characters, at most 200 bytes so the longest file name still fits).
+subs_output_name_valid() {
+  local name="${1:-}"
+  [[ -n "${name}" && "${name}" != */* && "${name}" != .* ]] || return 1
+  [[ ! "${name}" =~ [[:cntrl:]] ]] || return 1
+  local LC_ALL=C
+  ((${#name} <= 200))
+}
+
+# subs_output_files OUTPUT_NAME SOURCE TARGET: print the file names published
+# for a job as {source, target, bilingual}.
+subs_output_files() {
+  local name="${1:-}" src="${2:-}" tgt="${3:-}"
+  subs_output_name_valid "${name}" || die "${E_INPUT}" "unsafe output name: '${name}'"
+  [[ -n "${src}" && -n "${tgt}" ]] || die "${E_USAGE}" "usage: subs_output_files OUTPUT_NAME SOURCE TARGET"
+  jq -cn --arg n "${name}" --arg s "$(lang_label "${src}")" --arg t "$(lang_label "${tgt}")" \
+    '{source: "\($n).\($s).srt", target: "\($n).\($t).srt", bilingual: "\($n).bilingual.srt"}'
+}
