@@ -159,13 +159,45 @@ assert_jpeg() {
   jq -e --arg id "${id}" '
     .job_id == $id and .contact_sheet == "contact.jpg" and (.cues | length) == 3
     and .cues[0] == {n: 1, start_ms: 200, end_ms: 1200, source_text: "大师，还记得我吗？",
-                     frame: "cue-001.jpg", audio: "cue-001.wav"}
+                     frame: "cue-001.jpg", audio: "cue-001.wav",
+                     asr_text: "大师，还记得我吗？ 你给我下毒了！"}
     and ([.cues[].n] == [1, 2, 3])
   ' "${ev}/index.json"
   [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
   # Nothing is left behind in the job directory.
   run find "$(job_dir "${WS}" "${id}")" -maxdepth 1 -name '.evidence*'
   [ -z "$output" ]
+}
+
+@test "review evidence re-transcribes each cue snippet without a prompt" {
+  local id log="${BATS_TEST_TMPDIR}/whisper.log"
+  id="$(make_pending_job)"
+  DOUSUB_MOCK_WHISPER_LOG="${log}" run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq 0 ]
+  [ "$(grep -c -- '-ojf' "${log}")" = 3 ]
+  run grep -c -- '--prompt' "${log}"
+  [ "$output" = 0 ]
+  # No re-transcription leftovers in the evidence dir.
+  run find "$(job_dir "${WS}" "${id}")/evidence" -name '*.asr*'
+  [ -z "$output" ]
+}
+
+@test "review evidence with evidence_asr false leaves asr_text null" {
+  local id
+  id="$(make_pending_job)"
+  echo '{"evidence_asr": false}' >"${WS}/.dousub/settings.json"
+  DOUSUB_MOCK_WHISPER_FAIL=1 run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq 0 ]
+  jq -e '[.cues[].asr_text] == [null, null, null]' "$(job_dir "${WS}" "${id}")/evidence/index.json"
+}
+
+@test "a failing re-transcription leaves an empty asr_text but keeps the evidence" {
+  local id
+  id="$(make_pending_job)"
+  DOUSUB_MOCK_WHISPER_FAIL=1 run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq 0 ]
+  jq -e '[.cues[].asr_text] == ["", "", ""] and [.cues[].audio] == ["cue-001.wav", "cue-002.wav", "cue-003.wav"]' \
+    "$(job_dir "${WS}" "${id}")/evidence/index.json"
 }
 
 @test "review evidence frames are at most 720 px on the long side" {
