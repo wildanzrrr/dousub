@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# Stub cmake for installer tests. Configure (-S SRC -B BUILD) records the
+# source dir; --build BUILD writes BUILD/bin/whisper-cli, a script that
+# reports the version found in SRC/stub-version.
+# DOUSUB_STUB_CMAKE: ok (default), fail-configure, fail-build, or
+# needs-build-dir (the built binary only runs while BUILD exists, like a
+# binary linked against shared libraries in the build tree).
+set -Eeuo pipefail
+printf 'cmake %s\n' "$*" >>"${DOUSUB_STUB_LOG:-/dev/null}"
+mode="${DOUSUB_STUB_CMAKE:-ok}"
+
+if [[ "${1:-}" == --build ]]; then
+  build="$2"
+  [[ "${mode}" != fail-build ]] || { echo "stub cmake: build failed" >&2; exit 2; }
+  [[ -f "${build}/stub-source" ]] || { echo "stub cmake: not configured" >&2; exit 1; }
+  src="$(<"${build}/stub-source")"
+  version="$(<"${src}/stub-version")"
+  guard=":"
+  if [[ "${mode}" == needs-build-dir ]]; then
+    guard="[[ -d $(printf '%q' "${build}") ]] || { echo 'error while loading shared libraries: libwhisper.so.1' >&2; exit 127; }"
+  fi
+  mkdir -p "${build}/bin"
+  cat >"${build}/bin/whisper-cli" <<SCRIPT
+#!/usr/bin/env bash
+${guard}
+case "\${1:-}" in
+  --version) echo "whisper.cpp version: ${version}" ;;
+  *) echo "usage: whisper-cli [options] file0 ..." >&2 ;;
+esac
+SCRIPT
+  chmod +x "${build}/bin/whisper-cli"
+  exit 0
+fi
+
+src="" build=""
+while (($#)); do
+  case "$1" in
+    -S) src="$2"; shift ;;
+    -B) build="$2"; shift ;;
+  esac
+  shift
+done
+[[ "${mode}" != fail-configure ]] || { echo "stub cmake: configure failed" >&2; exit 1; }
+[[ -f "${src}/CMakeLists.txt" ]] || { echo "stub cmake: no CMakeLists.txt in ${src}" >&2; exit 1; }
+mkdir -p "${build}"
+printf '%s' "${src}" >"${build}/stub-source"

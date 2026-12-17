@@ -15,6 +15,43 @@ setup() {
   unset DOUSUB_ALLOW_ROOT DOUSUB_VERSIONS_FILE DOUSUB_BIN_DIR HERMES_HOME
 }
 
+# Downloads go through curl with file:// URLs.
+require_curl() {
+  command -v curl >/dev/null 2>&1 || skip "curl is not installed"
+}
+
+# fake_release: a tiny whisper.cpp tarball and a 64 KiB "model", plus a
+# manifest (DOUSUB_VERSIONS_FILE) that points at them with file:// URLs.
+fake_release() {
+  local d="${BATS_TEST_TMPDIR}/release"
+  mkdir -p "${d}/whisper.cpp-1.9.6"
+  printf 'project(stub)\n' >"${d}/whisper.cpp-1.9.6/CMakeLists.txt"
+  printf '1.9.6\n' >"${d}/whisper.cpp-1.9.6/stub-version"
+  tar -C "${d}" -czf "${d}/whisper.tar.gz" whisper.cpp-1.9.6
+  head -c 65536 /dev/urandom >"${d}/model.bin"
+  export FAKE_MODEL="${d}/model.bin"
+  export FAKE_MODEL_SHA
+  FAKE_MODEL_SHA="$(sha256_file "${FAKE_MODEL}")"
+  export DOUSUB_VERSIONS_FILE="${d}/versions.json"
+  jq --arg wurl "file://${d}/whisper.tar.gz" --arg wsha "$(sha256_file "${d}/whisper.tar.gz")" \
+    --arg murl "file://${FAKE_MODEL}" --arg msha "${FAKE_MODEL_SHA}" \
+    '.whisper_cpp.url = $wurl | .whisper_cpp.sha256 = $wsha
+     | .model.url = $murl | .model.sha256 = $msha | .model.size_bytes = 65536
+     | .min_free_mb = {data: 1, tmp: 1}' \
+    "${DOUSUB_ROOT}/assets/versions.json" >"${DOUSUB_VERSIONS_FILE}"
+}
+
+# set_manifest JQ_FILTER: edit the fake manifest in place.
+set_manifest() {
+  local tmp="${DOUSUB_VERSIONS_FILE}.tmp"
+  jq "$1" "${DOUSUB_VERSIONS_FILE}" >"${tmp}"
+  mv "${tmp}" "${DOUSUB_VERSIONS_FILE}"
+}
+
+engine_dir() {
+  printf '%s/dousub/engine/whisper.cpp-v1.9.6\n' "${XDG_DATA_HOME}"
+}
+
 # --- options ---------------------------------------------------------------
 
 @test "install.sh --help prints usage" {
@@ -227,4 +264,87 @@ setup() {
   grep -q '^apt-get install -y --no-install-recommends .*build-essential cmake$' "${DOUSUB_STUB_LOG}"
   [[ "$output" == *"as your normal user"* ]]
   [ ! -e "${XDG_DATA_HOME}/dousub/app" ]
+}
+
+# --- whisper.cpp build -----------------------------------------------------
+
+@test "download refuses plain http URLs" {
+  run install_download "http://example.invalid/x" "${BATS_TEST_TMPDIR}/x"
+  [ "$status" -eq "${E_INPUT}" ]
+}
+
+@test "the pinned source is verified, built with cmake and installed" {
+  require_curl
+  fake_release
+  install_parse_args --yes --jobs 2
+  run install_engine_step
+  [ "$status" -eq 0 ]
+  local dir
+  dir="$(engine_dir)"
+  [ -x "${dir}/whisper-cli" ]
+  [ "$(readlink "${XDG_DATA_HOME}/dousub/bin/whisper-cli")" = "${dir}/whisper-cli" ]
+  [ "$(install_whisper_version "${XDG_DATA_HOME}/dousub/bin/whisper-cli")" = 1.9.6 ]
+  grep -q -- '-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF' "${DOUSUB_STUB_LOG}"
+  grep -q -- '-DGGML_NATIVE=ON' "${DOUSUB_STUB_LOG}"
+  grep -q -- '--build .* -j 2 --target whisper-cli' "${DOUSUB_STUB_LOG}"
+  # The build directory is gone.
+  [ -z "$(find "${TMPDIR}" -mindepth 1 -maxdepth 1)" ]
+}
+
+@test "a source tarball with a wrong checksum is never extracted or built" {
+  require_curl
+  fake_release
+  set_manifest ".whisper_cpp.sha256 = \"$(printf '0%.0s' {1..64})\""
+  install_parse_args --yes
+  run install_engine_step
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == *"checksum"* ]]
+  run ! grep -q '^cmake' "${DOUSUB_STUB_LOG}"
+  [ ! -e "$(engine_dir)" ]
+  [ ! -e "${XDG_DATA_HOME}/dousub/bin/whisper-cli" ]
+}
+
+@test "a binary that needs its build directory is rejected" {
+  require_curl
+  fake_release
+  export DOUSUB_STUB_CMAKE=needs-build-dir
+  install_parse_args --yes
+  run install_engine_step
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [[ "$output" == *"build directory"* ]]
+  [ ! -e "$(engine_dir)" ]
+  [ -z "$(find "${XDG_DATA_HOME}/dousub" -name 'whisper.cpp-*')" ]
+}
+
+@test "a failing build leaves no engine behind" {
+  require_curl
+  fake_release
+  export DOUSUB_STUB_CMAKE=fail-build
+  install_parse_args --yes
+  run install_engine_step
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [ ! -e "$(engine_dir)" ]
+}
+
+@test "an installed engine that runs is reused without rebuilding" {
+  require_curl
+  fake_release
+  install_parse_args --yes
+  install_engine_step 2>/dev/null
+  : >"${DOUSUB_STUB_LOG}"
+  run install_engine_step
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"skipping the build"* ]]
+  run ! grep -q '^cmake' "${DOUSUB_STUB_LOG}"
+}
+
+@test "--whisper-bin links an existing whisper-cli after checking it runs" {
+  install_parse_args --yes --whisper-bin "${DOUSUB_ROOT}/tests/mocks/whisper-cli"
+  install_engine_step 2>/dev/null
+  [ "$(readlink "${XDG_DATA_HOME}/dousub/bin/whisper-cli")" = "${DOUSUB_ROOT}/tests/mocks/whisper-cli" ]
+  printf '#!/bin/sh\nexit 1\n' >"${BATS_TEST_TMPDIR}/broken"
+  chmod +x "${BATS_TEST_TMPDIR}/broken"
+  install_parse_args --yes --whisper-bin "${BATS_TEST_TMPDIR}/broken"
+  run install_engine_step
+  [ "$status" -eq "${E_DEPENDENCY}" ]
 }

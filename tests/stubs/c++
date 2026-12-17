@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Stub C++ compiler so the installer's dependency check passes in tests.
+set -Eeuo pipefail
+printf 'c++ %s\n' "$*" >>"${DOUSUB_STUB_LOG:-/dev/null}"
