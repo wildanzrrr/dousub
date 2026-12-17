@@ -766,3 +766,98 @@ cmd_process() {
   _jobs_print_result "${res}"
   return "${rc}"
 }
+
+_jobs_usage_batch() {
+  cat <<'EOF_USAGE'
+Usage: dousub batch DIR [options]
+
+Transcribe every video (mp4, mov, mkv, webm) under DIR, one at a time.
+Hidden files and the Review/, Output/ and .dousub/ folders are skipped.
+Finished jobs are skipped, interrupted jobs are resumed, and a failure does
+not stop the batch. Progress goes to stderr; the summary goes to stdout.
+
+Options
+  --source LANG     Spoken language (default from settings, zh)
+  --target LANG     Translation language (default from settings, id)
+  --threads N       whisper-cli threads (0 = whisper default)
+  --keep-wav        Keep the extracted audio.wav in each job folder
+  --retry-failed    Rerun jobs that previously FAILED
+  -h, --help        Show this help
+
+Exit status is 1 when any video failed. With --json the summary is
+  {"processed", "skipped", "resumed", "busy", "failed",
+   "jobs": [{"job_id", "media_name", "state", "action", "message"}]}
+EOF_USAGE
+}
+
+# _jobs_batch_summary RESULT_LINES: print the batch summary JSON.
+_jobs_batch_summary() {
+  jq -s '{
+    processed: map(select(.action == "processed")) | length,
+    skipped: map(select(.action == "skipped")) | length,
+    resumed: map(select(.action == "resumed")) | length,
+    busy: map(select(.action == "busy")) | length,
+    failed: map(select(.action == "failed")) | length,
+    jobs: map({job_id, media_name, state, action, message})
+  }' <<<"$1"
+}
+
+# _jobs_batch_table SUMMARY_JSON: human-readable batch summary.
+_jobs_batch_table() {
+  jq -r '
+    def clean: tostring | gsub("[[:cntrl:]]"; "?");
+    def pad($n): clean | . + (" " * ($n - length));
+    ("JOB       STATE            ACTION     NAME"),
+    (.jobs[] | "\((.job_id // "-")[0:8] | pad(8))  \((.state // "-") | pad(15))  \(.action | pad(9))  \(.media_name // "-" | clean)"
+      + (if .action == "failed" or .action == "busy" then "\n          \(.action): \(.message | clean)" else "" end)),
+    "",
+    "\(.jobs | length) videos: \(.processed) processed, \(.resumed) resumed, \(.skipped) skipped, \(.busy) busy, \(.failed) failed"
+  ' <<<"$1"
+}
+
+# dousub batch DIR [--source X] [--target Y] [--threads N] [--keep-wav] [--retry-failed]
+cmd_batch() {
+  local a
+  for a in "$@"; do
+    [[ "${a}" == -- ]] && break
+    case "${a}" in
+      -h | --help)
+        _jobs_usage_batch
+        return 0
+        ;;
+    esac
+  done
+  _jobs_parse_opts batch "$@"
+  ((${#JOBS_ARGS[@]} == 1)) || die "${E_USAGE}" "usage: dousub batch DIR [options]"
+  local dir="${JOBS_ARGS[0]}" ws res summary i total
+  [[ -d "${dir}" ]] || die "${E_NOT_FOUND}" "directory not found: ${dir}"
+  ws="$(workspace_require)" || exit "$?"
+  config_load
+  local -a files=() results=()
+  mapfile -d '' files < <(jobs_discover "${dir}")
+  total="${#files[@]}"
+  if ((total == 0)); then
+    log_info "no videos (${MEDIA_EXTENSIONS}) found under ${dir}"
+    if [[ "${DOUSUB_JSON:-0}" == 1 ]]; then
+      _jobs_batch_summary ""
+    else
+      printf 'No videos (%s) found under %s\n' "${MEDIA_EXTENSIONS}" "${dir}"
+    fi
+    return 0
+  fi
+  for ((i = 0; i < total; i++)); do
+    log_info "[$((i + 1))/${total}] ${files[i]##*/} ..."
+    res="$(jobs_process_one "${ws}" "${files[i]}" "${JOBS_RETRY_FAILED}")" || true
+    results+=("${res}")
+    log_info "[$((i + 1))/${total}] $(jq -r '"\(.action): \(.message)"' <<<"${res}")"
+  done
+  summary="$(_jobs_batch_summary "$(printf '%s\n' "${results[@]}")")"
+  if [[ "${DOUSUB_JSON:-0}" == 1 ]]; then
+    printf '%s\n' "${summary}"
+  else
+    _jobs_batch_table "${summary}"
+  fi
+  if [[ "$(jq -r .failed <<<"${summary}")" != 0 ]]; then
+    return "${E_GENERAL}"
+  fi
+}
