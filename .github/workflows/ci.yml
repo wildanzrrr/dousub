@@ -35,7 +35,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git make bats jq ffmpeg util-linux gawk coreutils findutils
+            ca-certificates curl git make bats jq ffmpeg util-linux gawk coreutils findutils
       - uses: actions/checkout@v7
       - name: Create unprivileged test user
         run: |
