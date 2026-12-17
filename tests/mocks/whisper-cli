@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Mock whisper-cli for tests. Mimics the whisper.cpp CLI flags dousub uses and
+# writes <of>.json (-ojf format) and <of>.srt.
+#
+# Env controls:
+#   DOUSUB_MOCK_WHISPER_FIXTURE  JSON file with a "transcription" array to emit
+#   DOUSUB_MOCK_WHISPER_EMPTY=1  emit an empty transcription
+#   DOUSUB_MOCK_WHISPER_FAIL=1   exit 1 without output
+#   DOUSUB_MOCK_WHISPER_LOG      append received argv (one per line) to this file
+set -Eeuo pipefail
+
+model="" lang="en" file="" of="" osrt=0 ojf=0
+if [[ -n "${DOUSUB_MOCK_WHISPER_LOG:-}" ]]; then
+  printf '%s\n' "$@" >>"${DOUSUB_MOCK_WHISPER_LOG}"
+fi
+while (($#)); do
+  case "$1" in
+    --version) echo "whisper.cpp version: 1.8.2-mock"; exit 0 ;;
+    -h | --help) echo "usage: whisper-cli [options] file0 ... -osrt -ojf -of"; exit 0 ;;
+    -m | --model) model="$2"; shift ;;
+    -l | --language) lang="$2"; shift ;;
+    -f | --file) file="$2"; shift ;;
+    -of | --output-file) of="$2"; shift ;;
+    -osrt | --output-srt) osrt=1 ;;
+    -ojf | --output-json-full) ojf=1 ;;
+    -t | --threads | -bs | --beam-size | -bo | --best-of | -ml | --max-len | -mc | --max-context) shift ;;
+    *) ;;
+  esac
+  shift
+done
+
+[[ "${DOUSUB_MOCK_WHISPER_FAIL:-0}" == 1 ]] && { echo "mock whisper: forced failure" >&2; exit 1; }
+[[ -f "${model}" ]] || { echo "error: failed to open model '${model}'" >&2; exit 2; }
+[[ -f "${file}" ]] || { echo "error: input file not found '${file}'" >&2; exit 2; }
+[[ -n "${of}" ]] || { echo "error: -of required by mock" >&2; exit 2; }
+
+if [[ "${DOUSUB_MOCK_WHISPER_EMPTY:-0}" == 1 ]]; then
+  transcription='[]'
+elif [[ -n "${DOUSUB_MOCK_WHISPER_FIXTURE:-}" ]]; then
+  transcription="$(jq -c '.transcription' "${DOUSUB_MOCK_WHISPER_FIXTURE}")"
+else
+  transcription="$(jq -cn '[
+    {offsets:{from:0,to:1970},text:"大师，还记得我吗？"},
+    {offsets:{from:2100,to:4200},text:"你给我下毒了！"}
+  ] | map(.timestamps = {from:"", to:""} | .tokens = [])')"
+fi
+
+srt_ts() { printf '%02d:%02d:%02d,%03d' $(($1 / 3600000)) $(($1 / 60000 % 60)) $(($1 / 1000 % 60)) $(($1 % 1000)); }
+
+if ((ojf)); then
+  jq -n --arg model "${model}" --arg lang "${lang}" --argjson t "${transcription}" '{
+    systeminfo: "MOCK",
+    model: {type: "mock", multilingual: true},
+    params: {model: $model, language: $lang, translate: false},
+    result: {language: $lang},
+    transcription: $t
+  }' >"${of}.json"
+fi
+if ((osrt)); then
+  : >"${of}.srt"
+  i=0
+  while IFS=$'\t' read -r from to text; do
+    i=$((i + 1))
+    printf '%d\n%s --> %s\n%s\n\n' "${i}" "$(srt_ts "${from}")" "$(srt_ts "${to}")" "${text}" >>"${of}.srt"
+  done < <(jq -r '.[] | [.offsets.from, .offsets.to, .text] | @tsv' <<<"${transcription}")
+fi
+echo "mock whisper: wrote ${of}" >&2
