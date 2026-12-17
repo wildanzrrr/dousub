@@ -12,7 +12,7 @@ IMAGE     ?= dousub-test
 SCRIPTS := $(wildcard bin/dousub install.sh tests/mocks/* tests/stubs/* tests/e2e/*.sh docker/*.sh)
 # Libraries are linted standalone; cross-module globals (E_*, S_*, DOUSUB_ROOT)
 # are defined in lib/common.sh and bin/dousub, hence SC2034/SC2154 are excluded.
-LIBS    := $(wildcard lib/*.sh tests/helpers.bash)
+LIBS    := $(wildcard lib/*.sh tests/*.bash tests/unit/*.bash)
 # Paths shipped in the release tarball.
 DIST_PATHS := $(wildcard VERSION LICENSE README.md install.sh bin lib assets hermes docs)
 
