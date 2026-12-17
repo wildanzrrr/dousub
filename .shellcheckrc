@@ -3,3 +3,5 @@ source-path=SCRIPTDIR
 source-path=SCRIPTDIR/..
 external-sources=true
 enable=check-unassigned-uppercase,deprecate-which,avoid-nullary-conditions
+# jq filters intentionally use $vars inside single quotes (passed with --arg).
+disable=SC2016
