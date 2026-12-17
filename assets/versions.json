@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "dousub": "0.1.0",
+  "whisper_cpp": {
+    "tag": "v1.9.6",
+    "version": "1.9.6",
+    "url": "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.6.tar.gz",
+    "sha256": "7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445",
+    "size_bytes": 10064959,
+    "target": "whisper-cli"
+  },
+  "model": {
+    "name": "ggml-large-v3-turbo.bin",
+    "repo": "ggerganov/whisper.cpp",
+    "revision": "5359861c739e955e79d9a303bcbc70fb988958b1",
+    "url": "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin",
+    "size_bytes": 1624555275,
+    "sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
+  },
+  "apt_packages": [
+    "bash",
+    "coreutils",
+    "findutils",
+    "grep",
+    "sed",
+    "gawk",
+    "util-linux",
+    "ca-certificates",
+    "curl",
+    "tar",
+    "gzip",
+    "ffmpeg",
+    "jq",
+    "build-essential",
+    "cmake"
+  ],
+  "min_free_mb": {
+    "data": 2048,
+    "tmp": 1024
+  }
+}
