@@ -465,3 +465,27 @@ has_error() {
   run subs_validate_review "$(case_review review-valid.json)" "${CASE}/bad-job.json"
   [ "$status" -eq "${E_INPUT}" ]
 }
+
+# ---------------------------------------------------------------------------
+# Output naming
+# ---------------------------------------------------------------------------
+
+@test "subs_output_files labels languages and keeps spaces and CJK" {
+  run subs_output_files "chouju karma 抽奖" zh id
+  [ "$status" -eq 0 ]
+  [ "$output" = '{"source":"chouju karma 抽奖.zh-CN.srt","target":"chouju karma 抽奖.id.srt","bilingual":"chouju karma 抽奖.bilingual.srt"}' ]
+  run subs_output_files clip en id
+  [ "$(jq -r .source <<<"$output")" = clip.en.srt ]
+}
+
+@test "subs_output_name_valid rejects anything but one safe path component" {
+  local bad
+  for bad in "" . .. a/b ../x /abs .hidden $'line\nbreak' "$(printf 'x%.0s' $(seq 1 201))"; do
+    run subs_output_name_valid "${bad}"
+    [ "$status" -ne 0 ]
+  done
+  subs_output_name_valid "chouju karma 抽奖-5ede26"
+  subs_output_name_valid "a..b"
+  run subs_output_files ../evil zh id
+  [ "$status" -eq "${E_INPUT}" ]
+}
