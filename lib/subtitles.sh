@@ -356,3 +356,149 @@ subs_output_files() {
   jq -cn --arg n "${name}" --arg s "$(lang_label "${src}")" --arg t "$(lang_label "${tgt}")" \
     '{source: "\($n).\($s).srt", target: "\($n).\($t).srt", bilingual: "\($n).bilingual.srt"}'
 }
+
+# ---------------------------------------------------------------------------
+# Publication
+# ---------------------------------------------------------------------------
+
+# _subs_stage STAGING JOB_FILE REVIEW_FILE OUTPUT_NAME WARNINGS_JSON: validate a
+# snapshot of the review, write the three SRT files and review.json into
+# STAGING, then reparse every SRT and compare it with the review. Meant to run
+# in a subshell; returns non-zero on any failure and leaves cleanup to the
+# caller.
+_subs_stage() {
+  local staging="$1" job="$2" review="$3" name="$4" warnings="$5"
+  local snap="${staging}/.review.snapshot.json" warn_file="${staging}/.warnings.json"
+
+  # Work from a private copy so the review cannot change between validation,
+  # rendering and hashing.
+  cp -- "${review}" "${snap}" || return "${E_GENERAL}"
+
+  local result rc=0 line
+  result="$(subs_validate_review "${snap}" "${job}")" || rc=$?
+  if ((rc != 0)); then
+    if ((rc == E_VALIDATION)); then
+      while IFS= read -r line; do
+        log_error "review rejected: ${line}"
+      done < <(jq -r '.errors[] | "\(if .cue == null then "" else "cue \(.cue) " end)\(.field // "review"): \(.reason)"' <<<"${result}")
+    fi
+    return "${rc}"
+  fi
+  if [[ -n "${warnings}" ]]; then
+    printf '%s\n' "${warnings}" >"${warn_file}" || return "${E_GENERAL}"
+  else
+    jq -c '.warnings' <<<"${result}" >"${warn_file}" || return "${E_GENERAL}"
+  fi
+
+  local src tgt files review_sha version="unknown" cues mode fname
+  src="$(jq -r '.settings.source' <"${job}")" || return "${E_GENERAL}"
+  tgt="$(jq -r '.settings.target' <"${job}")" || return "${E_GENERAL}"
+  files="$(subs_output_files "${name}" "${src}" "${tgt}")" || return
+  review_sha="$(sha256_file "${snap}")" || return
+  if [[ -f "${DOUSUB_ROOT:-}/VERSION" ]]; then
+    version="$(tr -d '[:space:]' <"${DOUSUB_ROOT}/VERSION")" || return "${E_GENERAL}"
+  fi
+  cues="$(jq -c '.cues' <"${snap}")" || return "${E_GENERAL}"
+
+  for mode in source target bilingual; do
+    fname="$(jq -r --arg m "${mode}" '.[$m]' <<<"${files}")" || return "${E_GENERAL}"
+    subs_render_srt "${cues}" "${mode}" >"${staging}/${fname}" || return "${E_GENERAL}"
+  done
+
+  jq -n \
+    --slurpfile job "${job}" \
+    --slurpfile rev "${snap}" \
+    --slurpfile warnings "${warn_file}" \
+    --argjson files "${files}" \
+    --arg review_sha "${review_sha}" \
+    --arg at "$(now_iso)" \
+    --arg version "${version}" '
+    $job[0] as $j
+    | $rev[0] as $r
+    | {
+        schema_version: 1,
+        job_id: $j.job_id,
+        video_sha256: $j.input.sha256,
+        draft_sha256: $j.draft_sha256,
+        review_sha256: $review_sha,
+        media_name: $j.input.name,
+        source: $j.settings.source,
+        target: $j.settings.target,
+        duration_ms: $j.media.duration_ms,
+        engine: {name: "whisper.cpp", version: $j.settings.engine_version, model_sha256: $j.settings.model_sha256},
+        reviewer: ($r.review.reviewer // null),
+        files: $files,
+        cue_count: ($r.cues | length),
+        warnings: ($warnings[0] | map({cue, kind, level, value})),
+        published_at: $at,
+        dousub_version: $version
+      }' >"${staging}/review.json" || return "${E_GENERAL}"
+
+  # Reparse every staged SRT and compare cue count, times and text.
+  local parsed
+  for mode in source target bilingual; do
+    fname="$(jq -r --arg m "${mode}" '.[$m]' <<<"${files}")" || return "${E_GENERAL}"
+    parsed="$(subs_parse_srt "${staging}/${fname}")" || return "${E_GENERAL}"
+    if ! jq -e --slurpfile rev "${snap}" --arg mode "${mode}" "${_SUBS_JQ_DEFS}"'
+        ($rev[0].cues | map({start_ms, end_ms, text: subs_text($mode)})) as $want
+        | type == "array"
+          and (map(.index) == [range(1; ($want | length) + 1)])
+          and (map({start_ms, end_ms, text}) == $want)
+      ' <<<"${parsed}" >/dev/null 2>&1; then
+      log_error "staged ${fname} does not match the review after reparsing"
+      return "${E_GENERAL}"
+    fi
+  done
+
+  rm -f -- "${snap}" "${warn_file}" || return "${E_GENERAL}"
+  chmod 0644 -- "${staging}"/* || return "${E_GENERAL}"
+  chmod 0755 -- "${staging}" || return "${E_GENERAL}"
+}
+
+# subs_publish JOB_FILE REVIEW_FILE OUTPUT_ROOT OUTPUT_NAME [WARNINGS_JSON]:
+# validate the review again, stage source, target and bilingual SRT files plus
+# a provenance review.json in OUTPUT_ROOT/.staging-*, reparse and compare them,
+# then rename the staging directory to OUTPUT_ROOT/OUTPUT_NAME. Existing output
+# is never overwritten (E_STATE). On any failure the staging directory is
+# removed and OUTPUT_ROOT is left as it was. Paths come only from the
+# arguments, never from the review. WARNINGS_JSON, when given, replaces the
+# warnings recorded in review.json. Prints {dir, files: [...]}.
+subs_publish() {
+  (($# >= 4)) || die "${E_USAGE}" "usage: subs_publish JOB_FILE REVIEW_FILE OUTPUT_ROOT OUTPUT_NAME [WARNINGS_JSON]"
+  local job="$1" review="$2" root="$3" name="$4" warnings="${5:-}"
+  subs_output_name_valid "${name}" || die "${E_INPUT}" "unsafe output name: '${name}'"
+  [[ -n "${root}" ]] || die "${E_USAGE}" "subs_publish: OUTPUT_ROOT is empty"
+  [[ -f "${job}" ]] || die "${E_NOT_FOUND}" "job record not found: ${job}"
+  [[ -f "${review}" ]] || die "${E_NOT_FOUND}" "review file not found: ${review}"
+  if [[ -n "${warnings}" ]]; then
+    jq -e 'type == "array"' <<<"${warnings}" >/dev/null 2>&1 ||
+      die "${E_USAGE}" "subs_publish: WARNINGS_JSON must be a JSON array"
+  fi
+
+  mkdir -p -- "${root}" 2>/dev/null || die "${E_GENERAL}" "cannot create output directory: ${root}"
+  root="$(cd -- "${root}" && pwd -P)" || die "${E_GENERAL}" "cannot access output directory: ${root}"
+  local final="${root}/${name}"
+  if [[ -e "${final}" || -L "${final}" ]]; then
+    die "${E_STATE}" "output already exists, refusing to overwrite: ${final}"
+  fi
+
+  local staging rc=0
+  staging="$(mktemp -d "${root}/.staging-XXXXXX" 2>/dev/null)" ||
+    die "${E_GENERAL}" "cannot create a staging directory in ${root}"
+  (_subs_stage "${staging}" "${job}" "${review}" "${name}" "${warnings}") || rc=$?
+  if ((rc == 0)) && [[ -e "${final}" || -L "${final}" ]]; then
+    log_error "output appeared while staging, refusing to overwrite: ${final}"
+    rc="${E_STATE}"
+  fi
+  if ((rc == 0)) && ! mv -T -- "${staging}" "${final}"; then
+    log_error "could not move staged output into place: ${final}"
+    rc="${E_GENERAL}"
+  fi
+  if ((rc != 0)); then
+    rm -rf -- "${staging}"
+    die "${rc}" "publication failed; nothing was published to ${root}"
+  fi
+  log_info "published ${final}"
+  jq -c --arg dir "${final}" \
+    '{dir: $dir, files: [.files.source, .files.target, .files.bilingual, "review.json"]}' <"${final}/review.json"
+}
