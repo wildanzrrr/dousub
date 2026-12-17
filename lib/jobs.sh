@@ -278,3 +278,26 @@ _jobs_model_cache_store() {
     '.[$k] = {size: $s, mtime: $m, sha256: $h}' <<<"${cur}")" || return "${E_GENERAL}"
   printf '%s\n' "${out}" | atomic_write "${cache}"
 }
+
+# ---------------------------------------------------------------------------
+# Input discovery
+# ---------------------------------------------------------------------------
+
+# jobs_discover DIR: print the supported videos under DIR (recursive) as
+# NUL-terminated paths in a stable byte order. Skips hidden files and
+# directories (so .dousub/) and anything inside Review/ or Output/. Paths may
+# contain spaces, newlines or CJK; read them with `mapfile -d ''`.
+jobs_discover() {
+  local dir="${1:-}" f
+  [[ -d "${dir}" ]] || die "${E_NOT_FOUND}" "directory not found: ${dir}"
+  {
+    find "${dir}" -mindepth 1 \
+      \( -type d \( -name Review -o -name Output -o -name '.*' \) -prune \) -o \
+      \( -type f ! -name '.*' -print0 \) ||
+      log_warn "some folders under ${dir} could not be read"
+  } | while IFS= read -r -d '' f; do
+    if media_is_supported "${f}"; then
+      printf '%s\0' "${f}"
+    fi
+  done | LC_ALL=C sort -z
+}
