@@ -245,3 +245,104 @@ assert_jpeg() {
   run dousub review evidence
   [ "$status" -eq "${E_USAGE}" ]
 }
+
+# ---------------------------------------------------------------------------
+# review prepare
+# ---------------------------------------------------------------------------
+
+@test "review prepare builds a portable folder with a verified video copy" {
+  local id rdir
+  id="$(make_pending_job "Clip 抽奖.MOV")"
+  run --separate-stderr dousub review prepare "${id}"
+  [ "$status" -eq 0 ]
+  rdir="${WS}/Review/${id}"
+  [ "$output" = "${rdir}" ]
+  [ -f "${rdir}/video.mov" ] && [ ! -L "${rdir}/video.mov" ]
+  cmp "${rdir}/video.mov" "${WS}/Input/Clip 抽奖.MOV"
+  [ "$(sha256_file "${rdir}/video.mov")" = "$(job_get "${WS}" "${id}" .input.sha256)" ]
+  cmp "${rdir}/draft.json" "$(job_dir "${WS}" "${id}")/draft.json"
+  [ "$(jq -r .video_file "${rdir}/request.json")" = video.mov ]
+  cmp "${WS}/Review/REVIEW.md" "${DOUSUB_ROOT}/assets/REVIEW.md"
+  run find "${WS}/Review" -type l
+  [ -z "$output" ]
+  run find "${rdir}" -name '.*'
+  [ -z "$output" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+}
+
+@test "review prepare is idempotent and never touches reviewed.json" {
+  local id rdir inode
+  id="$(make_pending_job)"
+  dousub -q review prepare "${id}" >/dev/null
+  rdir="${WS}/Review/${id}"
+  inode="$(stat -c %i "${rdir}/video.mp4")"
+  printf '{"mine": true}\n' >"${rdir}/reviewed.json"
+  run --separate-stderr dousub review prepare "${id}"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %i "${rdir}/video.mp4")" = "${inode}" ]
+  [ "$(cat "${rdir}/reviewed.json")" = '{"mine": true}' ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+  # A damaged copy is replaced by a verified one.
+  printf 'junk' >"${rdir}/video.mp4"
+  dousub -q review prepare "${id}" >/dev/null
+  cmp "${rdir}/video.mp4" "${WS}/Input/clip 抽奖.mp4"
+}
+
+@test "review prepare deletes a corrupted copy and fails" {
+  local id
+  id="$(make_pending_job)"
+  _review_copy_file() { printf 'corrupted\n' >"$2"; }
+  run --separate-stderr cmd_review_prepare "${id}"
+  [ "$status" -eq "${E_INPUT}" ]
+  [[ "$stderr" == *"copied video does not match the job record"* ]]
+  run find "${WS}/Review/${id}" -name '*video*'
+  [ -z "$output" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PENDING_REVIEW ]
+}
+
+@test "review prepare fails when the input changed since transcription" {
+  local id
+  id="$(make_pending_job)"
+  printf 'x' >>"${WS}/Input/clip 抽奖.mp4"
+  run --separate-stderr dousub review prepare "${id}"
+  [ "$status" -eq "${E_INPUT}" ]
+  [ ! -e "${WS}/Review/${id}/video.mp4" ]
+}
+
+@test "review prepare --pending prepares every pending job and reports failures" {
+  local a b c
+  a="$(make_pending_job "a.mp4")"
+  b="$(make_pending_job "b 视频.mkv")"
+  c="$(make_pending_job "c.webm")"
+  rm -f "${WS}/Input/c.webm"
+  run --separate-stderr dousub --json review prepare --pending
+  [ "$status" -eq "${E_GENERAL}" ]
+  jq -e --arg a "${a}" --arg b "${b}" --arg c "${c}" '
+    .prepared == 2 and .failed == 1
+    and ([.jobs[] | select(.ok) | .job_id] | sort) == ([$a, $b] | sort)
+    and ([.jobs[] | select(.ok | not) | .job_id] == [$c])
+    and ([.jobs[] | select(.ok | not) | .error][0] | test("input video missing"))
+  ' <<<"$output"
+  [ -f "${WS}/Review/${b}/video.mkv" ]
+  [ "$(job_get "${WS}" "${a}" .state)" = PREPARED ]
+  [ "$(job_get "${WS}" "${c}" .state)" = PENDING_REVIEW ]
+  # Nothing pending any more except the failed job.
+  run --separate-stderr dousub review prepare --pending
+  [ "$status" -eq "${E_GENERAL}" ]
+  [[ "$output" == *"prepare: 0 prepared, 1 failed"* ]]
+}
+
+@test "review prepare usage errors and refused states" {
+  run dousub review prepare
+  [ "$status" -eq "${E_USAGE}" ]
+  local id
+  id="$(make_pending_job)"
+  run dousub review prepare "${id}" --pending
+  [ "$status" -eq "${E_USAGE}" ]
+  job_create "${WS}" 0123456789abcdef '{"input":{"name":"q.mp4"}}'
+  run dousub review prepare 0123456789abcdef
+  [ "$status" -eq "${E_STATE}" ]
+  run --separate-stderr dousub --json review prepare "${id}"
+  [ "$status" -eq 0 ]
+  jq -e --arg id "${id}" '.job_id == $id and .ok and .video_file == "video.mp4" and .state == "PREPARED"' <<<"$output"
+}
