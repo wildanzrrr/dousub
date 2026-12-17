@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# dousub: video → reviewed subtitles. See `dousub --help` and docs/usage.md.
+set -Eeuo pipefail
+shopt -s inherit_errexit 2>/dev/null || true
+
+if ((BASH_VERSINFO[0] < 5)); then
+  printf 'error: dousub requires Bash 5 or newer (found %s)\n' "${BASH_VERSION}" >&2
+  exit 3
+fi
+
+DOUSUB_ROOT="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/.." && pwd -P)"
+export DOUSUB_ROOT
+
+# Modules are sourced in dependency order. Each defines functions only.
+# shellcheck source=../lib/common.sh
+source "${DOUSUB_ROOT}/lib/common.sh"
+# shellcheck source=../lib/config.sh
+source "${DOUSUB_ROOT}/lib/config.sh"
+# shellcheck source=../lib/media.sh
+source "${DOUSUB_ROOT}/lib/media.sh"
+# shellcheck source=../lib/transcribe.sh
+source "${DOUSUB_ROOT}/lib/transcribe.sh"
+# shellcheck source=../lib/jobs.sh
+source "${DOUSUB_ROOT}/lib/jobs.sh"
+# shellcheck source=../lib/subtitles.sh
+source "${DOUSUB_ROOT}/lib/subtitles.sh"
+# shellcheck source=../lib/review.sh
+source "${DOUSUB_ROOT}/lib/review.sh"
+# shellcheck source=../lib/install.sh
+source "${DOUSUB_ROOT}/lib/install.sh"
+# shellcheck source=../lib/doctor.sh
+source "${DOUSUB_ROOT}/lib/doctor.sh"
+
+DOUSUB_VERSION="$(<"${DOUSUB_ROOT}/VERSION")"
+readonly DOUSUB_VERSION
+
+usage() {
+  cat <<EOF
+dousub ${DOUSUB_VERSION}: turn videos into reviewed, synchronized subtitles
+
+Usage: dousub [global options] <command> [options]
+
+Workspace
+  init [DIR]                    Create a workspace (Input/, Review/, Output/, .dousub/)
+  config                        Print effective settings as JSON
+
+Transcription
+  process FILE [--source zh --target id]   Transcribe one video into a draft
+  batch DIR    [--source zh --target id]   Transcribe every video in DIR
+  status [JOB_ID]               Show jobs and their states
+  retry JOB_ID                  Retry the failed stage of a job
+
+Review (agent hand-off)
+  review next                   Show the next job awaiting review (use --json)
+  review evidence JOB_ID        Extract keyframes and audio snippets for review
+  review prepare JOB_ID|--pending   Build portable Review/<job>/ folders
+  review submit JOB_ID FILE     Validate and store a reviewed.json for a job
+
+Publication
+  validate JOB_ID               Validate a job's reviewed.json without publishing
+  finalize JOB_ID|--ready       Validate and publish SRT files to Output/
+
+Maintenance
+  doctor                        Check dependencies, model and engine
+
+Global options
+  --workspace DIR   Use DIR as the workspace (default: search upward from \$PWD)
+  --json            Machine-readable output on stdout
+  -q, --quiet       Only warnings and errors on stderr
+  -v, --verbose     Debug logging on stderr
+  -h, --help        Show help (also: dousub <command> --help)
+  -V, --version     Show version
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 dependency, 4 input, 5 validation,
+            6 locked, 7 not found, 8 state conflict.
+EOF
+}
+
+# Pull global options out of argv (anywhere before a literal "--").
+DOUSUB_JSON="${DOUSUB_JSON:-0}"
+declare -a DOUSUB_ARGS=()
+_parse_globals() {
+  while (($#)); do
+    case "$1" in
+      --json) DOUSUB_JSON=1 ;;
+      -q | --quiet) DOUSUB_QUIET=1 ;;
+      -v | --verbose) DOUSUB_LOG_LEVEL=debug ;;
+      --workspace)
+        (($# >= 2)) || die "${E_USAGE}" "--workspace needs a directory"
+        DOUSUB_WORKSPACE="$2"
+        shift
+        ;;
+      --workspace=*) DOUSUB_WORKSPACE="${1#*=}" ;;
+      --)
+        DOUSUB_ARGS+=("$@")
+        return 0
+        ;;
+      *) DOUSUB_ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+main() {
+  _parse_globals "$@"
+  export DOUSUB_JSON DOUSUB_QUIET DOUSUB_LOG_LEVEL DOUSUB_WORKSPACE
+  set -- "${DOUSUB_ARGS[@]}"
+
+  if (($# == 0)); then
+    usage >&2
+    exit "${E_USAGE}"
+  fi
+
+  local cmd="$1"
+  shift
+  case "${cmd}" in
+    -h | --help | help)
+      usage
+      return 0
+      ;;
+    -V | --version | version)
+      if [[ "${DOUSUB_JSON}" == 1 ]]; then
+        jq -n --arg v "${DOUSUB_VERSION}" '{version: $v}'
+      else
+        printf 'dousub %s\n' "${DOUSUB_VERSION}"
+      fi
+      return 0
+      ;;
+  esac
+
+  [[ "${cmd}" =~ ^[a-z][a-z-]*$ ]] || die "${E_USAGE}" "unknown command: ${cmd} (see dousub --help)"
+  local fn="cmd_${cmd//-/_}"
+  # Two-word commands: `review next` -> cmd_review_next
+  if (($#)) && [[ "$1" =~ ^[a-z][a-z-]*$ ]] && declare -F "${fn}_${1//-/_}" >/dev/null; then
+    fn="${fn}_${1//-/_}"
+    shift
+  fi
+  if ! declare -F "${fn}" >/dev/null; then
+    die "${E_USAGE}" "unknown command: ${cmd} (see dousub --help)"
+  fi
+  "${fn}" "$@"
+}
+
+main "$@"
