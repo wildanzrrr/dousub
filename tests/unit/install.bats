@@ -467,3 +467,123 @@ models_dir() {
   [ "$status" -eq 0 ]
   [ -z "$(find "$(models_dir)" -name 'ggml-large*')" ]
 }
+
+# --- per-user install ------------------------------------------------------
+
+# run_install [ROOT] ARGS...: full unattended install with the mock whisper,
+# all APT packages reported as installed and no model.
+run_install() {
+  local root="${DOUSUB_ROOT}"
+  if [[ "${1:-}" == --root ]]; then
+    root="$2"
+    shift 2
+  fi
+  export DOUSUB_STUB_INSTALLED="${INSTALL_APT_PACKAGES[*]}"
+  run "${root}/install.sh" --yes --skip-model --whisper-bin "${DOUSUB_ROOT}/tests/mocks/whisper-cli" "$@"
+}
+
+# make_release DIR VERSION: copy the shipped paths of this repo as a release.
+make_release() {
+  local dir="$1" version="$2" item
+  mkdir -p "${dir}"
+  for item in VERSION LICENSE README.md install.sh bin lib assets hermes docs; do
+    [[ -e "${DOUSUB_ROOT}/${item}" ]] && cp -R "${DOUSUB_ROOT}/${item}" "${dir}/"
+  done
+  printf '%s\n' "${version}" >"${dir}/VERSION"
+  local tmp="${dir}/assets/versions.json.tmp"
+  jq --arg v "${version}" '.dousub = $v' "${dir}/assets/versions.json" >"${tmp}"
+  mv "${tmp}" "${dir}/assets/versions.json"
+}
+
+data_dir() {
+  printf '%s/dousub\n' "${XDG_DATA_HOME}"
+}
+
+@test "a full install creates the app, current, launcher and settings" {
+  require_curl
+  run_install
+  [ "$status" -eq 0 ]
+  local v
+  v="$(cat "${DOUSUB_ROOT}/VERSION")"
+  [ "$(readlink "$(data_dir)/current")" = "app/${v}" ]
+  [ -x "$(data_dir)/app/${v}/bin/dousub" ]
+  [ -f "$(data_dir)/app/${v}/assets/versions.json" ]
+  [ ! -e "$(data_dir)/app/${v}/tests" ]
+  [ ! -e "$(data_dir)/app/${v}.new" ]
+  [ "$(readlink "${HOME}/.local/bin/dousub")" = "$(data_dir)/current/bin/dousub" ]
+  run "${HOME}/.local/bin/dousub" --version
+  [ "$output" = "dousub ${v}" ]
+  [ "$(cat "${XDG_CONFIG_HOME}/dousub/settings.json")" = "{}" ]
+}
+
+@test "the PATH line is printed when ~/.local/bin is not on PATH" {
+  require_curl
+  run_install
+  [ "$status" -eq 0 ]
+  [[ "$output" == *'export PATH="$HOME/.local/bin:$PATH"'* ]]
+  PATH="${HOME}/.local/bin:${PATH}" run install_path_hint
+  [ -z "$output" ]
+}
+
+@test "reinstalling keeps settings and replaces the same version" {
+  require_curl
+  printf '{"target":"en"}\n' >"${XDG_CONFIG_HOME}/dousub/settings.json"
+  run_install
+  [ "$status" -eq 0 ]
+  local v
+  v="$(cat "${DOUSUB_ROOT}/VERSION")"
+  printf 'stale\n' >"$(data_dir)/app/${v}/stale-file"
+  run_install
+  [ "$status" -eq 0 ]
+  [ ! -e "$(data_dir)/app/${v}/stale-file" ]
+  [ "$(jq -r .target "${XDG_CONFIG_HOME}/dousub/settings.json")" = en ]
+  [ -z "$(find "$(data_dir)/app" -maxdepth 1 -name '*.old.*')" ]
+}
+
+@test "an update switches current to the new version" {
+  require_curl
+  run_install
+  local rel="${BATS_TEST_TMPDIR}/rel 2"
+  make_release "${rel}" 9.9.9
+  run_install --root "${rel}"
+  [ "$status" -eq 0 ]
+  [ "$(readlink "$(data_dir)/current")" = app/9.9.9 ]
+  run "${HOME}/.local/bin/dousub" --version
+  [ "$output" = "dousub 9.9.9" ]
+}
+
+@test "a failed update leaves the previous version working" {
+  require_curl
+  run_install
+  local v rel="${BATS_TEST_TMPDIR}/broken"
+  v="$(cat "${DOUSUB_ROOT}/VERSION")"
+  make_release "${rel}" 9.9.9
+  printf '#!/usr/bin/env bash\nexit 1\n' >"${rel}/bin/dousub"
+  run_install --root "${rel}"
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [[ "$output" == *"current installation is unchanged"* ]]
+  [ "$(readlink "$(data_dir)/current")" = "app/${v}" ]
+  [ ! -e "$(data_dir)/app/9.9.9" ]
+  [ ! -e "$(data_dir)/app/9.9.9.new" ]
+  run "${HOME}/.local/bin/dousub" --version
+  [ "$output" = "dousub ${v}" ]
+}
+
+@test "an existing non-symlink launcher is not overwritten" {
+  require_curl
+  mkdir -p "${HOME}/.local/bin"
+  printf 'mine\n' >"${HOME}/.local/bin/dousub"
+  run_install
+  [ "$status" -eq "${E_STATE}" ]
+  [ "$(cat "${HOME}/.local/bin/dousub")" = mine ]
+}
+
+@test "a held install lock makes a second installer fail fast" {
+  require_curl
+  mkdir -p "$(data_dir)"
+  exec {fd}>>"$(data_dir)/.install.lock"
+  flock -n "${fd}"
+  run_install
+  exec {fd}>&-
+  [ "$status" -eq "${E_LOCKED}" ]
+}
