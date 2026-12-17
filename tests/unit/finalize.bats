@@ -209,3 +209,37 @@ submitted_job() {
   [ -f "${WS}/Output/quiet/quiet.id.srt" ] && [ ! -s "${WS}/Output/quiet/quiet.id.srt" ]
   [ "$(jq .cue_count "${WS}/Output/quiet/review.json")" -eq 0 ]
 }
+
+# assert_one_json: $output is exactly one JSON document.
+assert_one_json() {
+  [ -n "$output" ]
+  [ "$(jq -s length <<<"$output")" -eq 1 ]
+}
+
+@test "every --json output of the review flow is pure JSON on stdout" {
+  local id
+  id="$(make_pending_job)"
+  run --separate-stderr dousub --json review next
+  [ "$status" -eq 0 ] && assert_one_json
+  run --separate-stderr dousub --json review evidence "${id}"
+  [ "$status" -eq 0 ] && assert_one_json
+  run --separate-stderr dousub --json review prepare "${id}"
+  [ "$status" -eq 0 ] && assert_one_json
+  run --separate-stderr dousub --json review prepare --pending
+  [ "$status" -eq 0 ] && assert_one_json
+  make_review_for "${id}" '.review.timing_checked = false' >"${WS}/Review/${id}/reviewed.json"
+  run --separate-stderr dousub --json validate "${id}"
+  [ "$status" -eq "${E_VALIDATION}" ] && assert_one_json
+  run --separate-stderr dousub --json review submit "${id}"
+  [ "$status" -eq "${E_VALIDATION}" ] && assert_one_json
+  make_review_for "${id}" >"${WS}/Review/${id}/reviewed.json"
+  run --separate-stderr dousub --json review submit "${id}"
+  [ "$status" -eq 0 ] && assert_one_json
+  [ -n "$stderr" ]
+  run --separate-stderr dousub --json finalize --ready
+  [ "$status" -eq 0 ] && assert_one_json
+  run --separate-stderr dousub --json finalize "${id}"
+  [ "$status" -eq "${E_STATE}" ] && assert_one_json
+  run --separate-stderr dousub --json review next
+  [ "$status" -eq 0 ] && assert_one_json
+}
