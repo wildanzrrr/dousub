@@ -24,15 +24,15 @@ Runtime dependencies are packaged Unix tools only: `bash coreutils findutils gre
 | `lib/media.sh` | `ffprobe` parsing and audio extraction. |
 | `lib/transcribe.sh` | `whisper-cli` invocation and draft normalization. |
 | `lib/jobs.sh` | Job IDs, state machine, locks, `process`, `batch`, `status`, `retry`. |
-| `lib/review.sh` | Review folders, evidence, `review next/prepare/evidence/submit`. |
-| `lib/subtitles.sh` | Review validation, SRT rendering, reparse, atomic publication, `finalize`, `validate`. |
+| `lib/review.sh` | Review hand-off (`review next/evidence/prepare/submit`), `validate`, `finalize`. |
+| `lib/subtitles.sh` | Review validation rules, SRT rendering and parsing, atomic publication (`subs_*`). |
 | `lib/install.sh`, `install.sh` | Installer: dependencies, whisper.cpp build, model, uninstall. |
 | `lib/doctor.sh` | `dousub doctor` health checks. |
 | `assets/` | `versions.json` (pinned versions and checksums), `REVIEW.md`, JSON schemas. |
 | `hermes/skills/dousub/SKILL.md` | Skill that teaches Hermes agent to operate dousub. |
 | `tests/unit/*.bats` | bats-core unit tests, one file per lib module. |
 | `tests/e2e/` | End-to-end scripts (mock whisper in CI, real model in Docker locally). |
-| `tests/fixtures/`, `tests/mocks/` | JSON fixtures and fake executables (`whisper-cli`). |
+| `tests/fixtures/`, `tests/mocks/`, `tests/stubs/` | JSON fixtures, the fake `whisper-cli` (always on PATH in tests) and installer-only stubs (`apt-get`, `sudo`, `cmake`, ...). |
 | `docker/` | `debian:trixie` test image and e2e runner. |
 | `docs/` | Markdown documentation. |
 
