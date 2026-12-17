@@ -825,6 +825,60 @@ install_user_steps() {
 }
 
 # ---------------------------------------------------------------------------
+# Uninstall
+# ---------------------------------------------------------------------------
+
+# install_uninstall_files: remove the launcher, app versions, engine and
+# links. Keeps settings, workspaces, APT packages and (unless
+# --purge-models) models. --hermes-skill also removes the Hermes skill.
+install_uninstall_files() {
+  local data launcher
+  data="$(config_data_dir)"
+  [[ "${data}" == /*/* ]] || die "${E_USAGE}" "refusing to uninstall from suspicious data dir '${data}'"
+  launcher="$(install_bin_dir)/dousub"
+  if [[ -L "${launcher}" ]]; then
+    rm -f -- "${launcher}"
+  elif [[ -e "${launcher}" ]]; then
+    log_warn "${launcher} is not a symlink made by the installer; left in place"
+  fi
+  rm -f -- "${data}/current"
+  rm -rf -- "${data:?}/app" "${data:?}/engine" "${data:?}/bin"
+  if ((INSTALL_OPT_PURGE_MODELS)); then
+    rm -rf -- "${data:?}/models"
+  fi
+  if ((INSTALL_OPT_HERMES)); then
+    rm -rf -- "$(install_hermes_skill_dir)"
+  fi
+  rm -f -- "${data}/.install.lock"
+  rmdir -- "${data}" 2>/dev/null || true
+}
+
+install_uninstall() {
+  local data
+  data="$(config_data_dir)"
+  {
+    printf 'dousub will be uninstalled for this user:\n'
+    printf '  remove: %s/dousub, %s/{current,app,engine,bin}\n' "$(install_bin_dir)" "${data}"
+    if ((INSTALL_OPT_PURGE_MODELS)); then
+      printf '  remove models: %s/models\n' "${data}"
+    else
+      printf '  keep models: %s/models (add --purge-models to delete them)\n' "${data}"
+    fi
+    printf '  keep: settings in %s, your workspaces and APT packages\n' "$(config_config_dir)"
+  } >&2
+  install_confirm
+  if [[ -d "${data}" ]]; then
+    with_lock "${data}/.install.lock" install_uninstall_files
+  else
+    install_uninstall_files
+  fi
+  printf 'dousub uninstalled. Settings kept in %s\n' "$(config_config_dir)"
+  if ((!INSTALL_OPT_PURGE_MODELS)) && [[ -d "${data}/models" ]]; then
+    printf 'Models kept in %s/models\n' "${data}"
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -835,6 +889,10 @@ install_main() {
     return 0
   fi
   install_check_user
+  if ((INSTALL_OPT_UNINSTALL)); then
+    install_uninstall
+    return 0
+  fi
   install_preflight
   local -a missing=()
   mapfile -t missing < <(install_missing_packages)
