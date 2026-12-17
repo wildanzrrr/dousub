@@ -442,7 +442,8 @@ _jobs_stage_transcribe() {
   model="$(cfg model)" || exit "$?"
   threads="$(cfg threads)" || exit "$?"
   prompt="$(transcribe_prompt_for "${src}")" || exit "$?"
-  transcribe_run "${dir}/audio.wav" "${dir}/raw" "${src}" "${model}" "${threads:-0}" "${prompt}"
+  transcribe_run "${dir}/audio.wav" "${dir}/raw" "${src}" "${model}" "${threads:-0}" "${prompt}" \
+    "$(transcribe_dtw_for "${model}")"
 }
 
 _jobs_stage_normalize() {
