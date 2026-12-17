@@ -132,3 +132,40 @@ transcribe_normalize() {
         | . + {target_text: ""} ]
   ' "${raw}"
 }
+
+# transcribe_build_draft JOB_FILE CUES_JSON: print draft.json (see
+# docs/json-contract.md) for the job record in JOB_FILE and a cue array.
+transcribe_build_draft() {
+  local job_file="$1" cues="$2"
+  [[ -f "${job_file}" ]] || die "${E_NOT_FOUND}" "job record not found: ${job_file}"
+  json_valid "${job_file}" || die "${E_STATE}" "corrupt job record: ${job_file}"
+  jq -e '
+    (.job_id | type == "string") and (.input.sha256 | type == "string")
+    and (.settings.source | type == "string") and (.settings.target | type == "string")
+    and (.media.duration_ms | type == "number" and . >= 1)
+  ' "${job_file}" >/dev/null 2>&1 ||
+    die "${E_STATE}" "job record lacks input, settings or media fields: ${job_file}"
+  # Cues travel on stdin: a long transcript can exceed the argv size limit.
+  jq -e --slurpfile job "${job_file}" --argjson v "${DOUSUB_SCHEMA_VERSION}" '
+    if type != "array" then error("cues must be an array") else . end
+    | . as $cues
+    | $job[0] as $j
+    | {
+        schema_version: $v,
+        job_id: $j.job_id,
+        video_sha256: $j.input.sha256,
+        media_name: ($j.input.name // ""),
+        source: $j.settings.source,
+        target: $j.settings.target,
+        duration_ms: $j.media.duration_ms,
+        engine: {
+          name: "whisper.cpp",
+          version: ($j.settings.engine_version // "unknown"),
+          model: (($j.settings.model // "") | sub(".*/"; "")),
+          model_sha256: ($j.settings.model_sha256 // "")
+        },
+        flags: {empty_result: ($cues | length == 0)},
+        cues: $cues
+      }
+  ' <<<"${cues}" 2>/dev/null || die "${E_INPUT}" "invalid cue list for draft"
+}

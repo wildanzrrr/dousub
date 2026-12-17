@@ -248,3 +248,44 @@ seg() {
   run transcribe_normalize "${T}/raw.json" 5080 24660
   [ "$(jq -c '[.[] | [.start_ms, .end_ms, .source_text]]' <<<"$output")" = '[[5080,7050,"大师，还记得我吗？"],[7180,9280,"你给我下毒了！"]]' ]
 }
+
+# ---------------------------------------------------------------------------
+# transcribe_build_draft
+# ---------------------------------------------------------------------------
+
+@test "transcribe_build_draft reproduces the contract fixture" {
+  local cues
+  cues="$(jq -c '.cues' "$(fixture contracts/draft-valid.json)")"
+  run transcribe_build_draft "$(fixture contracts/job.json)" "${cues}"
+  [ "$status" -eq 0 ]
+  [ "$(jq -S . <<<"$output")" = "$(jq -S . "$(fixture contracts/draft-valid.json)")" ]
+}
+
+@test "transcribe_build_draft flags an empty result" {
+  run transcribe_build_draft "$(fixture contracts/job.json)" '[]'
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .flags.empty_result <<<"$output")" = true ]
+  [ "$(jq -r '.cues | length' <<<"$output")" = 0 ]
+  [ "$(jq -r .engine.model <<<"$output")" = ggml-large-v3-turbo.bin ]
+}
+
+@test "transcribe_build_draft handles a long cue list" {
+  local cues
+  cues="$(jq -cn '[range(0; 4000) | {start_ms: (. * 10), end_ms: (. * 10 + 5),
+    source_text: "这是一个很长的测试句子，用来检查参数长度限制。", target_text: ""}]')"
+  run transcribe_build_draft "$(fixture contracts/job.json)" "${cues}"
+  [ "$status" -eq 0 ]
+  [ "$(jq '.cues | length' <<<"$output")" = 4000 ]
+}
+
+@test "transcribe_build_draft: bad job or cues" {
+  run transcribe_build_draft "${T}/nope.json" '[]'
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+  printf '{"job_id":"x"}' >"${T}/job.json"
+  run transcribe_build_draft "${T}/job.json" '[]'
+  [ "$status" -eq "${E_STATE}" ]
+  run transcribe_build_draft "$(fixture contracts/job.json)" '{"cues":1}'
+  [ "$status" -eq "${E_INPUT}" ]
+  run transcribe_build_draft "$(fixture contracts/job.json)" 'not json'
+  [ "$status" -eq "${E_INPUT}" ]
+}
