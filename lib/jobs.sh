@@ -661,3 +661,108 @@ jobs_process_one() {
   printf '%s\n' "${out##*$'\n'}"
   return "${rc}"
 }
+
+# ---------------------------------------------------------------------------
+# dousub process / batch
+# ---------------------------------------------------------------------------
+
+# Set by _jobs_parse_opts.
+JOBS_RETRY_FAILED=0
+declare -ga JOBS_ARGS=()
+
+# _jobs_parse_opts CMD ARGS...: parse the options shared by process and batch
+# into config flags, JOBS_RETRY_FAILED and positional JOBS_ARGS.
+_jobs_parse_opts() {
+  local cmd="$1"
+  shift
+  JOBS_RETRY_FAILED=0
+  JOBS_ARGS=()
+  while (($#)); do
+    case "$1" in
+      --source | --target)
+        (($# >= 2)) || die "${E_USAGE}" "${cmd}: $1 needs a value"
+        config_set_flag "${1#--}" "$2"
+        shift
+        ;;
+      --threads)
+        if (($# < 2)) || ! is_uint "$2"; then
+          die "${E_USAGE}" "${cmd}: --threads needs a non-negative integer"
+        fi
+        config_set_flag_json threads "$2"
+        shift
+        ;;
+      --keep-wav) config_set_flag_json keep_wav true ;;
+      --retry-failed) JOBS_RETRY_FAILED=1 ;;
+      --)
+        shift
+        JOBS_ARGS+=("$@")
+        return 0
+        ;;
+      -*) die "${E_USAGE}" "${cmd}: unknown option $1 (see dousub ${cmd} --help)" ;;
+      *) JOBS_ARGS+=("$1") ;;
+    esac
+    shift
+  done
+}
+
+_jobs_usage_process() {
+  cat <<'EOF_USAGE'
+Usage: dousub process FILE [options]
+
+Transcribe one video (mp4, mov, mkv, webm) into a draft awaiting review.
+A video that was already processed with the same languages and model is
+skipped; an interrupted job is resumed.
+
+Options
+  --source LANG     Spoken language (default from settings, zh)
+  --target LANG     Translation language (default from settings, id)
+  --threads N       whisper-cli threads (0 = whisper default)
+  --keep-wav        Keep the extracted audio.wav in the job folder
+  --retry-failed    Rerun the job if it previously FAILED
+  -h, --help        Show this help
+
+Prints the job ID, or with --json:
+  {"job_id", "state", "action": "processed|resumed|skipped|busy|failed", "message"}
+EOF_USAGE
+}
+
+# _jobs_print_result RESULT_JSON: print a process result on stdout.
+_jobs_print_result() {
+  local res="$1" id action msg
+  if [[ "${DOUSUB_JSON:-0}" == 1 ]]; then
+    jq '{job_id, state, action, message}' <<<"${res}"
+    return 0
+  fi
+  id="$(jq -r '.job_id // ""' <<<"${res}")"
+  action="$(jq -r '.action' <<<"${res}")"
+  msg="$(jq -r '.message' <<<"${res}")"
+  case "${action}" in
+    processed | resumed | skipped) log_info "${id:+job ${id}: }${action}: ${msg}" ;;
+    busy) log_warn "${id:+job ${id}: }busy: ${msg}" ;;
+  esac
+  if [[ -n "${id}" ]]; then
+    printf '%s\n' "${id}"
+  fi
+}
+
+# dousub process FILE [--source X] [--target Y] [--threads N] [--keep-wav] [--retry-failed]
+cmd_process() {
+  local a
+  for a in "$@"; do
+    [[ "${a}" == -- ]] && break
+    case "${a}" in
+      -h | --help)
+        _jobs_usage_process
+        return 0
+        ;;
+    esac
+  done
+  _jobs_parse_opts process "$@"
+  ((${#JOBS_ARGS[@]} == 1)) || die "${E_USAGE}" "usage: dousub process FILE [options] (use dousub batch DIR for a folder)"
+  local ws res rc=0
+  ws="$(workspace_require)" || exit "$?"
+  config_load
+  res="$(jobs_process_one "${ws}" "${JOBS_ARGS[0]}" "${JOBS_RETRY_FAILED}")" || rc=$?
+  _jobs_print_result "${res}"
+  return "${rc}"
+}
