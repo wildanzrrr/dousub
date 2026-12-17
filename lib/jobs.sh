@@ -199,3 +199,82 @@ job_list() {
     | sort_by(.created_at, .job_id) | .[].job_id
   ' "${files[@]}"
 }
+
+# ---------------------------------------------------------------------------
+# Queue helpers
+# ---------------------------------------------------------------------------
+
+# _jobs_wait_lock LOCKFILE CMD...: run CMD in a subshell while holding a
+# blocking exclusive flock on LOCKFILE (waits up to 60 s). For short critical
+# sections such as cache updates and output-name allocation.
+_jobs_wait_lock() {
+  local lock="$1" fd rc=0
+  shift
+  mkdir -p -- "$(dirname -- "${lock}")"
+  exec {fd}>>"${lock}"
+  if ! flock -w 60 "${fd}"; then
+    exec {fd}>&-
+    die "${E_LOCKED}" "timed out waiting for lock: ${lock}"
+  fi
+  ("$@") || rc=$?
+  exec {fd}>&-
+  return "${rc}"
+}
+
+# ---------------------------------------------------------------------------
+# Model checksum (cached: the model is about 1.6 GB)
+# ---------------------------------------------------------------------------
+
+# jobs_model_sha256 MODEL: print the model's SHA-256 without re-hashing it on
+# every run. Sources, in order:
+#   1. the installer's marker <model_dir>/.<model_name>.sha256-verified when it
+#      is not older than the model and starts with a 64-hex digest;
+#   2. $(config_data_dir)/cache/model-sha256.json, keyed by absolute path and
+#      checked against size and mtime;
+#   3. hashing the file, then storing the result in that cache.
+# Dies E_DEPENDENCY when the model is missing.
+jobs_model_sha256() {
+  local model="${1:-}" marker tok="" abs meta size mtime cache sha=""
+  if [[ -z "${model}" || ! -f "${model}" || ! -r "${model}" ]]; then
+    die "${E_DEPENDENCY}" "whisper model not found: ${model:-<unset>} (run install.sh or set model in settings)"
+  fi
+  marker="$(dirname -- "${model}")/.$(basename -- "${model}").sha256-verified"
+  if [[ -f "${marker}" && ! "${marker}" -ot "${model}" ]]; then
+    read -r tok _ <"${marker}" || true
+    if [[ "${tok}" =~ ^[a-f0-9]{64}$ ]]; then
+      printf '%s\n' "${tok}"
+      return 0
+    fi
+  fi
+  abs="$(readlink -f -- "${model}")" || die "${E_DEPENDENCY}" "cannot resolve model path: ${model}"
+  meta="$(stat -L -c '%s %Y' -- "${abs}")" || die "${E_DEPENDENCY}" "cannot stat model: ${abs}"
+  size="${meta% *}"
+  mtime="${meta#* }"
+  cache="$(config_data_dir)/cache/model-sha256.json"
+  if [[ -f "${cache}" ]]; then
+    sha="$(jq -r --arg k "${abs}" --argjson s "${size}" --argjson m "${mtime}" '
+      (.[$k] // {}) | select(.size == $s and .mtime == $m) | .sha256 // empty
+    ' "${cache}" 2>/dev/null)" || sha=""
+    if [[ "${sha}" =~ ^[a-f0-9]{64}$ ]]; then
+      printf '%s\n' "${sha}"
+      return 0
+    fi
+  fi
+  log_info "computing the model checksum once for ${abs##*/} (cached afterwards)"
+  sha="$(sha256_file "${abs}")" || exit "$?"
+  _jobs_wait_lock "${cache}.lock" _jobs_model_cache_store "${cache}" "${abs}" "${size}" "${mtime}" "${sha}" ||
+    log_warn "could not update the model checksum cache: ${cache}"
+  printf '%s\n' "${sha}"
+}
+
+# _jobs_model_cache_store CACHE KEY SIZE MTIME SHA: merge one entry into the
+# cache file. An unreadable or invalid cache is replaced.
+_jobs_model_cache_store() {
+  local cache="$1" key="$2" size="$3" mtime="$4" sha="$5" cur='{}' out
+  if [[ -f "${cache}" ]] && jq -e 'type == "object"' "${cache}" >/dev/null 2>&1; then
+    cur="$(<"${cache}")"
+  fi
+  out="$(jq --arg k "${key}" --argjson s "${size}" --argjson m "${mtime}" --arg h "${sha}" \
+    '.[$k] = {size: $s, mtime: $m, sha256: $h}' <<<"${cur}")" || return "${E_GENERAL}"
+  printf '%s\n' "${out}" | atomic_write "${cache}"
+}
