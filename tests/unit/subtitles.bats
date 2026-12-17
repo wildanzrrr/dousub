@@ -134,3 +134,59 @@ valid_cues() {
   run subs_render_srt '[{"start_ms":-5,"end_ms":10,"source_text":"a","target_text":"b"}]' target
   [ "$status" -eq "${E_INPUT}" ]
 }
+
+# ---------------------------------------------------------------------------
+# SRT parsing
+# ---------------------------------------------------------------------------
+
+@test "subs_parse_srt round-trips rendered tracks with identical timings" {
+  local mode out
+  for mode in source target bilingual; do
+    out="${BATS_TEST_TMPDIR}/${mode}.srt"
+    subs_render_srt "$(valid_cues)" "${mode}" >"${out}"
+    run subs_parse_srt "${out}"
+    [ "$status" -eq 0 ]
+    jq -e --slurpfile r "$(fixture contracts/review-valid.json)" '
+      length == 3
+      and (map(.index) == [1, 2, 3])
+      and (map([.start_ms, .end_ms]) == ($r[0].cues | map([.start_ms, .end_ms])))
+    ' <<<"$output"
+  done
+  run subs_parse_srt "${BATS_TEST_TMPDIR}/bilingual.srt"
+  [ "$(jq -r '.[0].text' <<<"$output")" = $'Suhu, masih inget gue?\n大师，还记得我吗？' ]
+}
+
+@test "subs_parse_srt tolerates a BOM, CRLF, extra blank lines and dot separators" {
+  local f="${BATS_TEST_TMPDIR}/crlf 字幕.srt"
+  printf '\xef\xbb\xbf\r\n1\r\n00:00:01.000 --> 00:00:02,500\r\nHello\r\nworld  \r\n\r\n\r\n\r\n2\r\n01:00:00,000 --> 100:00:00,001\r\n你好\r\n\r\n' >"${f}"
+  run subs_parse_srt "${f}"
+  [ "$status" -eq 0 ]
+  [ "$output" = '[{"index":1,"start_ms":1000,"end_ms":2500,"text":"Hello\nworld"},{"index":2,"start_ms":3600000,"end_ms":360000001,"text":"你好"}]' ]
+}
+
+@test "subs_parse_srt returns an empty array for an empty file" {
+  : >"${BATS_TEST_TMPDIR}/empty.srt"
+  run subs_parse_srt "${BATS_TEST_TMPDIR}/empty.srt"
+  [ "$status" -eq 0 ]
+  [ "$output" = '[]' ]
+}
+
+@test "subs_parse_srt rejects malformed SRT with E_INPUT" {
+  local f="${BATS_TEST_TMPDIR}/bad.srt" body
+  for body in \
+    $'1\n00:00:01,000 --> 00:00:02,000\n' \
+    $'one\n00:00:01,000 --> 00:00:02,000\ntext\n' \
+    $'1\n00:00:01,000 -> 00:00:02,000\ntext\n' \
+    $'1\n00:00:01 --> 00:00:02,000\ntext\n' \
+    $'1\n00:61:01,000 --> 00:62:02,000\ntext\n' \
+    $'just some text\nwithout structure\n'; do
+    printf '%s' "${body}" >"${f}"
+    run subs_parse_srt "${f}"
+    [ "$status" -eq "${E_INPUT}" ]
+  done
+}
+
+@test "subs_parse_srt fails with E_NOT_FOUND for a missing file" {
+  run subs_parse_srt "${BATS_TEST_TMPDIR}/missing.srt"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+}
