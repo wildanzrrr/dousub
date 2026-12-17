@@ -54,7 +54,7 @@ Review (agent hand-off)
   review next                   Show the next job awaiting review (use --json)
   review evidence JOB_ID        Extract keyframes and audio snippets for review
   review prepare JOB_ID|--pending   Build portable Review/<job>/ folders
-  review submit JOB_ID FILE     Validate and store a reviewed.json for a job
+  review submit JOB_ID [FILE]   Validate and store a reviewed.json for a job
 
 Publication
   validate JOB_ID               Validate a job's reviewed.json without publishing
