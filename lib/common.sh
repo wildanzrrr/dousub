@@ -169,7 +169,7 @@ json_valid() {
 
 # json_get PATH FILTER: print a raw jq value (empty string for null).
 json_get() {
-  jq -r "$2 // empty" "$1"
+  jq -r "($2) | if . == null then empty else . end" "$1"
 }
 
 # now_iso: current UTC time in ISO-8601.
