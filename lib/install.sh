@@ -1,2 +1,349 @@
 # shellcheck shell=bash
-# lib/install.sh: placeholder
+# lib/install.sh: one-command installer (docs/plan.md §3).
+#
+# Entry point: install_main "$@" (called by ./install.sh). Steps:
+#   preflight -> confirm -> apt packages -> whisper.cpp build -> model ->
+#   per-user app install -> doctor -> atomic switch of `current` and launcher.
+#
+# Test and container hooks (environment):
+#   DOUSUB_VERSIONS_FILE  manifest to use instead of assets/versions.json
+#   DOUSUB_OS_RELEASE     os-release file to read (default /etc/os-release)
+#   DOUSUB_BIN_DIR        launcher directory (default ~/.local/bin)
+#   DOUSUB_ALLOW_ROOT=1   allow the per-user install as root (containers, CI)
+#   DOUSUB_TEST_EUID      pretend to run with this effective UID (tests only)
+#   DOUSUB_GGML_NATIVE    ON (default) or OFF, see install_build_whisper
+
+# APT packages needed at runtime and for the whisper.cpp build. Kept in sync
+# with assets/versions.json (a unit test enforces it) because this list is
+# needed before jq is installed.
+readonly -a INSTALL_APT_PACKAGES=(
+  bash coreutils findutils grep sed gawk util-linux ca-certificates curl
+  tar gzip ffmpeg jq build-essential cmake
+)
+
+# Paths copied from the release into $DATA/app/<version>/.
+readonly -a INSTALL_APP_PATHS=(VERSION LICENSE README.md install.sh bin lib assets hermes docs)
+
+# ---------------------------------------------------------------------------
+# Options
+# ---------------------------------------------------------------------------
+
+install_usage() {
+  cat <<'EOF'
+Usage: bash install.sh [options]
+
+Install dousub for the current user: APT packages (with sudo when needed),
+a pinned whisper.cpp build, the ggml-large-v3-turbo model, the app under
+$XDG_DATA_HOME/dousub and the launcher ~/.local/bin/dousub.
+
+Options
+  --yes               Unattended: do not ask for confirmation
+  --deps-only         Install the APT packages and exit (run as root on
+                      systems without sudo, then rerun as your user)
+  --model-file PATH   Import an existing ggml-large-v3-turbo.bin after
+                      verifying its size and SHA-256 (no model download)
+  --skip-model        Do not install the model (CI and testing)
+  --whisper-bin PATH  Use an existing whisper-cli instead of building it
+  --hermes-skill      Also install the Hermes agent skill into
+                      ${HERMES_HOME:-~/.hermes}/skills/media/dousub/
+  --jobs N            Build parallelism (default: min(nproc, 4))
+  --uninstall         Remove the launcher, app versions and engine. Keeps
+                      settings, models, workspaces and APT packages
+  --purge-models      With --uninstall, also delete downloaded models
+  -h, --help          Show this help
+
+Never run the per-user install as root. Exit codes: 0 ok, 2 usage,
+3 dependency, 5 checksum or verification failure.
+EOF
+}
+
+# install_default_jobs: min(nproc, 4).
+install_default_jobs() {
+  local n
+  n="$(nproc 2>/dev/null || echo 1)"
+  is_uint "${n}" || n=1
+  ((n > 4)) && n=4
+  ((n < 1)) && n=1
+  printf '%s\n' "${n}"
+}
+
+# install_parse_args ARGS...: set the INSTALL_OPT_* globals.
+install_parse_args() {
+  declare -g INSTALL_OPT_YES=0 INSTALL_OPT_DEPS_ONLY=0 INSTALL_OPT_SKIP_MODEL=0
+  declare -g INSTALL_OPT_HERMES=0 INSTALL_OPT_UNINSTALL=0 INSTALL_OPT_PURGE_MODELS=0
+  declare -g INSTALL_OPT_HELP=0 INSTALL_OPT_MODEL_FILE="" INSTALL_OPT_WHISPER_BIN=""
+  declare -g INSTALL_OPT_JOBS=""
+  while (($#)); do
+    case "$1" in
+      -y | --yes) INSTALL_OPT_YES=1 ;;
+      --deps-only) INSTALL_OPT_DEPS_ONLY=1 ;;
+      --skip-model) INSTALL_OPT_SKIP_MODEL=1 ;;
+      --hermes-skill) INSTALL_OPT_HERMES=1 ;;
+      --uninstall) INSTALL_OPT_UNINSTALL=1 ;;
+      --purge-models) INSTALL_OPT_PURGE_MODELS=1 ;;
+      -h | --help) INSTALL_OPT_HELP=1 ;;
+      --model-file | --whisper-bin | --jobs)
+        if (($# < 2)) || [[ -z "$2" ]]; then
+          die "${E_USAGE}" "$1 needs a value"
+        fi
+        case "$1" in
+          --model-file) INSTALL_OPT_MODEL_FILE="$2" ;;
+          --whisper-bin) INSTALL_OPT_WHISPER_BIN="$2" ;;
+          --jobs) INSTALL_OPT_JOBS="$2" ;;
+        esac
+        shift
+        ;;
+      --model-file=*) INSTALL_OPT_MODEL_FILE="${1#*=}" ;;
+      --whisper-bin=*) INSTALL_OPT_WHISPER_BIN="${1#*=}" ;;
+      --jobs=*) INSTALL_OPT_JOBS="${1#*=}" ;;
+      *) die "${E_USAGE}" "unknown option: $1 (see bash install.sh --help)" ;;
+    esac
+    shift
+  done
+  if [[ -n "${INSTALL_OPT_JOBS}" ]]; then
+    [[ "${INSTALL_OPT_JOBS}" =~ ^[1-9][0-9]*$ ]] || die "${E_USAGE}" "--jobs needs a positive integer"
+  else
+    INSTALL_OPT_JOBS="$(install_default_jobs)"
+  fi
+  if [[ -n "${INSTALL_OPT_MODEL_FILE}" ]] && ((INSTALL_OPT_SKIP_MODEL)); then
+    die "${E_USAGE}" "--model-file and --skip-model cannot be combined"
+  fi
+  if ((INSTALL_OPT_PURGE_MODELS && !INSTALL_OPT_UNINSTALL)); then
+    die "${E_USAGE}" "--purge-models only works with --uninstall"
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Manifest (assets/versions.json)
+# ---------------------------------------------------------------------------
+
+install_versions_file() {
+  printf '%s\n' "${DOUSUB_VERSIONS_FILE:-${DOUSUB_ROOT}/assets/versions.json}"
+}
+
+# install_manifest FILTER: print a raw value from the manifest; die if absent.
+install_manifest() {
+  local file value
+  file="$(install_versions_file)"
+  [[ -r "${file}" ]] || die "${E_NOT_FOUND}" "version manifest not found: ${file}"
+  value="$(jq -r "($1) // empty" "${file}")" || die "${E_INPUT}" "invalid version manifest: ${file}"
+  [[ -n "${value}" ]] || die "${E_INPUT}" "version manifest ${file} has no value for $1"
+  printf '%s\n' "${value}"
+}
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+install_bin_dir() { printf '%s\n' "${DOUSUB_BIN_DIR:-${HOME}/.local/bin}"; }
+install_hermes_skill_dir() { printf '%s/skills/media/dousub\n' "${HERMES_HOME:-${HOME}/.hermes}"; }
+
+# install_euid: effective UID (DOUSUB_TEST_EUID overrides it in tests).
+install_euid() { printf '%s\n' "${DOUSUB_TEST_EUID:-${EUID}}"; }
+
+# ---------------------------------------------------------------------------
+# Temporary files: removed by install_cleanup (EXIT trap in install.sh)
+# ---------------------------------------------------------------------------
+
+declare -ga INSTALL_TMP_PATHS=()
+
+# install_mktemp_dir PREFIX: create and register a temp dir under $TMPDIR.
+install_mktemp_dir() {
+  local dir
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/dousub-$1.XXXXXX")" || die "${E_GENERAL}" "cannot create a temporary directory in ${TMPDIR:-/tmp}"
+  INSTALL_TMP_PATHS+=("${dir}")
+  printf '%s\n' "${dir}"
+}
+
+install_cleanup() {
+  local p
+  for p in "${INSTALL_TMP_PATHS[@]}"; do
+    [[ -n "${p}" ]] && rm -rf -- "${p}"
+  done
+  INSTALL_TMP_PATHS=()
+}
+
+# ---------------------------------------------------------------------------
+# Preflight
+# ---------------------------------------------------------------------------
+
+# _install_os_field KEY FILE: read KEY from an os-release file without sourcing it.
+_install_os_field() {
+  local key="$1" file="$2" line value=""
+  while IFS= read -r line; do
+    if [[ "${line}" == "${key}="* ]]; then
+      value="${line#*=}"
+      value="${value#\"}"
+      value="${value%\"}"
+      value="${value#\'}"
+      value="${value%\'}"
+    fi
+  done <"${file}"
+  printf '%s\n' "${value}"
+}
+
+# install_check_platform: die on non-Linux, warn on non-Debian or not Debian 13.
+install_check_platform() {
+  local kernel file id="" version_id=""
+  kernel="$(uname -s)"
+  [[ "${kernel}" == Linux ]] || die "${E_DEPENDENCY}" "dousub supports Linux only (found ${kernel})"
+  file="${DOUSUB_OS_RELEASE:-/etc/os-release}"
+  if [[ -r "${file}" ]]; then
+    id="$(_install_os_field ID "${file}")"
+    version_id="$(_install_os_field VERSION_ID "${file}")"
+  fi
+  if [[ "${id}" != debian ]]; then
+    log_warn "this is not Debian (ID=${id:-unknown}); dousub is tested on Debian 13 only"
+  elif [[ "${version_id}" != 13 ]]; then
+    log_warn "this is Debian ${version_id:-unknown}; dousub is tested on Debian 13 (trixie)"
+  fi
+  return 0
+}
+
+# install_detect_arch: print amd64 or arm64; die on anything else.
+install_detect_arch() {
+  local arch
+  if command -v dpkg >/dev/null 2>&1; then
+    arch="$(dpkg --print-architecture)"
+  else
+    case "$(uname -m)" in
+      x86_64) arch=amd64 ;;
+      aarch64 | arm64) arch=arm64 ;;
+      *) arch="$(uname -m)" ;;
+    esac
+  fi
+  case "${arch}" in
+    amd64 | arm64) printf '%s\n' "${arch}" ;;
+    *) die "${E_DEPENDENCY}" "unsupported architecture ${arch} (dousub needs amd64 or arm64)" ;;
+  esac
+}
+
+# _install_existing_ancestor DIR: print DIR or its nearest existing parent.
+_install_existing_ancestor() {
+  local dir="$1"
+  while [[ ! -e "${dir}" && "${dir}" != / && -n "${dir}" ]]; do
+    dir="$(dirname -- "${dir}")"
+  done
+  printf '%s\n' "${dir:-/}"
+}
+
+# install_check_writable DIR...: die unless each DIR (or the parent that
+# would hold it) is a writable directory. Creates nothing.
+install_check_writable() {
+  local dir base
+  for dir in "$@"; do
+    base="$(_install_existing_ancestor "${dir}")"
+    [[ -d "${base}" && -w "${base}" ]] || die "${E_DEPENDENCY}" "not writable: ${dir} (checked ${base})"
+  done
+}
+
+# install_free_mb DIR: free megabytes on the filesystem that holds DIR.
+install_free_mb() {
+  local base
+  base="$(_install_existing_ancestor "$1")"
+  df -Pm -- "${base}" | awk 'NR == 2 { print $4 }'
+}
+
+# install_check_space DIR NEED_MB LABEL: die if DIR has less than NEED_MB free.
+install_check_space() {
+  local dir="$1" need="$2" label="$3" free
+  free="$(install_free_mb "${dir}")"
+  is_uint "${free}" || die "${E_DEPENDENCY}" "cannot read free disk space for ${dir}"
+  if ((free < need)); then
+    die "${E_DEPENDENCY}" "not enough disk space for ${label} in ${dir}: ${free} MB free, ${need} MB needed"
+  fi
+  log_debug "disk ${label}: ${free} MB free in ${dir} (need ${need} MB)"
+}
+
+# install_check_user: refuse the per-user install as root.
+install_check_user() {
+  if [[ "$(install_euid)" == 0 ]] && ((!INSTALL_OPT_DEPS_ONLY)) && [[ "${DOUSUB_ALLOW_ROOT:-0}" != 1 ]]; then
+    die "${E_USAGE}" "do not run the dousub install as root. Run 'bash install.sh --deps-only' as root for packages, then 'bash install.sh' as your normal user (DOUSUB_ALLOW_ROOT=1 overrides this in containers)"
+  fi
+}
+
+# _install_human_mb BYTES
+_install_human_mb() {
+  printf '%s MB\n' "$((($1 + 999999) / 1000000))"
+}
+
+# install_print_plan MISSING_PKGS...: summary of what will happen (stderr).
+install_print_plan() {
+  local data config bin
+  data="$(config_data_dir)"
+  config="$(config_config_dir)"
+  bin="$(install_bin_dir)"
+  {
+    printf 'dousub %s will be installed for user %s\n' "$(<"${DOUSUB_ROOT}/VERSION")" "$(id -un 2>/dev/null || echo "?")"
+    if (($#)); then
+      printf '  APT packages to install: %s\n' "$*"
+    else
+      printf '  APT packages: all present\n'
+    fi
+    if ((INSTALL_OPT_DEPS_ONLY)); then
+      return 0
+    fi
+    if command -v jq >/dev/null 2>&1; then
+      if [[ -n "${INSTALL_OPT_WHISPER_BIN}" ]]; then
+        printf '  whisper-cli: use %s\n' "${INSTALL_OPT_WHISPER_BIN}"
+      else
+        printf '  whisper.cpp %s: build from source (download %s)\n' \
+          "$(install_manifest .whisper_cpp.tag)" "$(_install_human_mb "$(install_manifest .whisper_cpp.size_bytes)")"
+      fi
+      if ((INSTALL_OPT_SKIP_MODEL)); then
+        printf '  model: skipped (--skip-model)\n'
+      elif [[ -n "${INSTALL_OPT_MODEL_FILE}" ]]; then
+        printf '  model: import %s\n' "${INSTALL_OPT_MODEL_FILE}"
+      else
+        printf '  model %s: download %s unless already verified\n' \
+          "$(install_manifest .model.name)" "$(_install_human_mb "$(install_manifest .model.size_bytes)")"
+      fi
+    else
+      printf '  whisper.cpp source and the Whisper model (about 1.6 GB) are downloaded after jq is installed\n'
+    fi
+    printf '  program files and models: %s\n' "${data}"
+    printf '  settings: %s\n' "${config}"
+    printf '  launcher: %s/dousub\n' "${bin}"
+    if ((INSTALL_OPT_HERMES)); then
+      printf '  Hermes skill: %s\n' "$(install_hermes_skill_dir)"
+    fi
+  } >&2
+}
+
+# install_confirm: ask unless --yes. A non-interactive run needs --yes.
+install_confirm() {
+  ((INSTALL_OPT_YES)) && return 0
+  [[ -t 0 ]] || die "${E_USAGE}" "no terminal to confirm on; rerun with --yes for an unattended install"
+  local answer
+  read -r -p "Continue? [y/N] " answer
+  [[ "${answer,,}" == y || "${answer,,}" == yes ]] || die "${E_GENERAL}" "installation cancelled"
+}
+
+# install_preflight: platform, architecture and writable paths.
+install_preflight() {
+  require_bash5
+  install_check_platform
+  local arch
+  arch="$(install_detect_arch)"
+  log_debug "architecture: ${arch}"
+  ((INSTALL_OPT_DEPS_ONLY)) && return 0
+  install_check_writable "$(config_data_dir)" "$(config_config_dir)" "$(install_bin_dir)" "${TMPDIR:-/tmp}"
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+install_main() {
+  install_parse_args "$@"
+  if ((INSTALL_OPT_HELP)); then
+    install_usage
+    return 0
+  fi
+  install_check_user
+  install_preflight
+  local -a missing=()
+  install_print_plan "${missing[@]}"
+  install_confirm
+}
