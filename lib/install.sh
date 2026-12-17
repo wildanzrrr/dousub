@@ -548,6 +548,141 @@ install_engine_step() {
 }
 
 # ---------------------------------------------------------------------------
+# Model
+# ---------------------------------------------------------------------------
+
+install_models_dir() { printf '%s/models\n' "$(config_data_dir)"; }
+
+# install_model_marker MODEL: marker written after a full verification.
+install_model_marker() {
+  printf '%s/.%s.sha256-verified\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+
+# install_model_is_verified MODEL SIZE SHA256: cheap check. MODEL has SIZE
+# bytes and a marker holding SHA256 that is not older than MODEL.
+install_model_is_verified() {
+  local model="$1" size="$2" sha="$3" marker
+  marker="$(install_model_marker "${model}")"
+  [[ -f "${model}" && -f "${marker}" ]] || return 1
+  [[ "$(install_file_size "${model}")" == "${size}" ]] || return 1
+  [[ "$(<"${marker}")" == "${sha}" ]] || return 1
+  [[ ! "${model}" -nt "${marker}" ]]
+}
+
+# install_model_verify FILE SIZE SHA256: full check, size first.
+install_model_verify() {
+  local file="$1" size="$2" sha="$3" actual
+  actual="$(install_file_size "${file}")"
+  if [[ "${actual}" != "${size}" ]]; then
+    log_error "size mismatch for ${file}: expected ${size} bytes, got ${actual}"
+    return 1
+  fi
+  install_verify_sha256 "${file}" "${sha}"
+}
+
+# install_model_write_marker MODEL SHA256
+install_model_write_marker() {
+  printf '%s\n' "$2" | atomic_write "$(install_model_marker "$1")"
+}
+
+# install_model_space MODEL SIZE: enough room next to MODEL for SIZE bytes.
+install_model_space() {
+  local dir need
+  dir="$(dirname -- "$1")"
+  need="$((($2 + 1048575) / 1048576 + 64))"
+  install_check_space "${dir}" "${need}" "the model"
+}
+
+# install_model_import SRC MODEL SIZE SHA256: verify SRC, then copy it to
+# MODEL atomically. A file that fails verification changes nothing.
+install_model_import() {
+  local src="$1" model="$2" size="$3" sha="$4"
+  [[ -f "${src}" && -r "${src}" ]] || die "${E_NOT_FOUND}" "model file not found or unreadable: ${src}"
+  log_info "verifying ${src} (size and SHA-256)"
+  install_model_verify "${src}" "${size}" "${sha}" ||
+    die "${E_VALIDATION}" "${src} is not the pinned $(basename -- "${model}"); nothing was changed"
+  if install_model_is_verified "${model}" "${size}" "${sha}"; then
+    log_info "the installed model is already this verified file"
+    return 0
+  fi
+  install_model_space "${model}" "${size}"
+  local tmp="${model}.import.$$"
+  cp -- "${src}" "${tmp}" || {
+    rm -f -- "${tmp}"
+    die "${E_GENERAL}" "could not copy ${src}"
+  }
+  if ! install_model_verify "${tmp}" "${size}" "${sha}"; then
+    rm -f -- "${tmp}"
+    die "${E_VALIDATION}" "the copy of ${src} is corrupt; nothing was changed"
+  fi
+  mv -f -- "${tmp}" "${model}"
+  install_model_write_marker "${model}" "${sha}"
+  log_info "imported model to ${model}"
+}
+
+# install_model_download URL MODEL SIZE SHA256: download to MODEL.part
+# (resumable), verify, then rename. A bad download deletes the .part and
+# leaves any previous MODEL untouched.
+install_model_download() {
+  local url="$1" model="$2" size="$3" sha="$4"
+  local part="${model}.part" have=0
+  [[ -f "${part}" ]] && have="$(install_file_size "${part}")"
+  if ((have > size)); then
+    rm -f -- "${part}"
+    have=0
+  fi
+  if ((have < size)); then
+    ((have > 0)) && log_info "resuming the model download at ${have} of ${size} bytes"
+    log_info "downloading $(basename -- "${model}") ($(_install_human_mb "${size}"))"
+    install_download "${url}" "${part}" --resume ||
+      die "${E_DEPENDENCY}" "model download failed; rerun the installer to resume (${part} is kept)"
+  fi
+  log_info "verifying the downloaded model"
+  if ! install_model_verify "${part}" "${size}" "${sha}"; then
+    rm -f -- "${part}"
+    die "${E_VALIDATION}" "the downloaded model failed verification and was deleted; any previous model is unchanged"
+  fi
+  mv -f -- "${part}" "${model}"
+  install_model_write_marker "${model}" "${sha}"
+  log_info "model ready: ${model}"
+}
+
+# install_model_step: provide $DATA/models/<name>, the exact pinned model.
+# Never substitutes another model.
+install_model_step() {
+  if ((INSTALL_OPT_SKIP_MODEL)); then
+    log_info "skipping the model (--skip-model)"
+    return 0
+  fi
+  local name url size sha model
+  name="$(install_manifest .model.name)"
+  url="$(install_manifest .model.url)"
+  size="$(install_manifest .model.size_bytes)"
+  sha="$(install_manifest .model.sha256)"
+  model="$(install_models_dir)/${name}"
+  mkdir -p -- "$(install_models_dir)"
+
+  if [[ -n "${INSTALL_OPT_MODEL_FILE}" ]]; then
+    install_model_import "${INSTALL_OPT_MODEL_FILE}" "${model}" "${size}" "${sha}"
+    return 0
+  fi
+  if install_model_is_verified "${model}" "${size}" "${sha}"; then
+    log_info "reusing the verified model ${model}"
+    return 0
+  fi
+  if [[ -f "${model}" && "$(install_file_size "${model}")" == "${size}" ]]; then
+    log_info "verifying the existing model ${model}"
+    if install_model_verify "${model}" "${size}" "${sha}"; then
+      install_model_write_marker "${model}" "${sha}"
+      return 0
+    fi
+    log_warn "the existing model failed verification; downloading a fresh copy"
+  fi
+  install_model_space "${model}" "${size}"
+  install_model_download "${url}" "${model}" "${size}" "${sha}"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -570,4 +705,5 @@ install_main() {
   fi
   require_cmd jq curl sha256sum tar gzip flock
   install_engine_step
+  install_model_step
 }
