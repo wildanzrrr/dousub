@@ -34,6 +34,7 @@ grep -qiE 'skipping the build|already installed' "${HOME}/reinstall.log" ||
 if [[ -d /media ]] && compgen -G "/media/*" >/dev/null; then
   step "transcribe /media with the real model"
   ws="${HOME}/subs"
+  rm -rf -- "${ws}" # fresh workspace each run; the engine and model stay cached
   dousub -q init "${ws}" >/dev/null
   find /media -maxdepth 1 -type f \( -iname '*.mp4' -o -iname '*.mov' -o -iname '*.mkv' -o -iname '*.webm' \) \
     -exec cp -t "${ws}/Input/" {} +
