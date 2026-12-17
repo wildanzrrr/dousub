@@ -37,8 +37,14 @@ jobs:
           apt-get install -y --no-install-recommends \
             ca-certificates git make bats jq ffmpeg util-linux gawk coreutils findutils
       - uses: actions/checkout@v7
-      - run: make test
-      - run: make e2e-mock
+      - name: Create unprivileged test user
+        run: |
+          useradd --create-home tester
+          chown -R tester:tester "$GITHUB_WORKSPACE"
+      - name: Unit tests (as non-root, like the target server)
+        run: su tester -c 'make test'
+      - name: End-to-end (mock whisper)
+        run: su tester -c 'make e2e-mock'
 
   build:
     name: Build release tarball
