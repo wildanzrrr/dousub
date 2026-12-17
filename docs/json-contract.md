@@ -44,15 +44,21 @@ The same file name with different content gets a different job. If two jobs woul
 
 ```
 QUEUED ──► TRANSCRIBING ──► PENDING_REVIEW ──► PREPARED ──► COMPLETED
-               │   │              │               │
-               │   └──► FAILED ◄──┘(processing)   └──► NEEDS_ATTENTION ──► PREPARED / PENDING_REVIEW / QUEUED
-               └──► NEEDS_ATTENTION
-FAILED ──► QUEUED / TRANSCRIBING (retry)
+               │                  │               │   ▲
+               └──► FAILED        └───────┬───────┘   │
+                      │                   ▼           │
+                      │            NEEDS_ATTENTION ───┘ (review accepted, or finalize JOB_ID)
+                      ▼
+                    QUEUED (retry) ──► TRANSCRIBING
 ```
+
+These are the transitions the commands perform. `lib/jobs.sh` (`JOB_TRANSITIONS`) also allows a few
+that no command uses in v0.1 (`TRANSCRIBING → NEEDS_ATTENTION`, `PREPARED → PENDING_REVIEW`,
+`NEEDS_ATTENTION → PENDING_REVIEW / QUEUED`, `FAILED → TRANSCRIBING`).
 
 - `PENDING_REVIEW`: the draft exists and no review has been accepted yet.
 - `PREPARED`: review material is ready. That means `review evidence` or `review prepare` ran, or `review submit` stored a `reviewed.json`. A `PREPARED` job **with** `reviewed.json` is what `finalize --ready` picks up.
-- `NEEDS_ATTENTION`: a review was rejected (stale, unresolved or invalid) or the draft is empty. `error` says why.
+- `NEEDS_ATTENTION`: a review was rejected (stale, unresolved or invalid) or publication failed. `error` says why and `recovery` gives the next command. An empty draft is not an error: the job goes to `PENDING_REVIEW` with `flags.empty_result: true`, and the reviewer confirms it with `no_dialogue`.
 - `FAILED`: probing, extraction or transcription failed. `dousub retry` resumes from the failed stage.
 - `COMPLETED`: validated and published. This is terminal.
 
@@ -132,12 +138,12 @@ or by finalize picking up `Review/<job_id>/reviewed.json`. **dousub never takes 
 
 **Blocking.** Any of these rejects the review, and existing output is untouched:
 
-1. Invalid JSON, wrong `schema_version`, or unknown top-level or cue fields.
+1. Invalid JSON (or more than one JSON document), wrong `schema_version`, or missing or unknown top-level, `review` or cue fields.
 2. `job_id`, `video_sha256`, `draft_sha256`, `source`, `target` or `duration_ms` differ from `job.json`.
 3. The input video changed since transcription (hash mismatch).
 4. `audio_checked`, `frames_checked` or `timing_checked` is not `true`.
 5. `unresolved` is non-empty.
-6. Blank `source_text` or `target_text`, or a placeholder translation (`TODO`, `TBD`, `...`, `???`, `[translate]`, `<target>`, or text identical to `source_text` for different languages).
+6. Blank `source_text` or `target_text`, a placeholder translation (compared trimmed and case-insensitively: `TODO`, `TBD`, `...`, `…`, `???`, `[translate]`, `<target>`, `translation`, `xxx`), or a `target_text` identical to `source_text`.
 7. A time that is not a non-negative integer, `end_ms <= start_ms`, cues out of order, overlapping cues, or `end_ms > duration_ms`.
 8. Empty `cues` without `no_dialogue: true`.
 
