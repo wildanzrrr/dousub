@@ -58,8 +58,14 @@ in order: the installer's verified marker next to the model (if it is not older 
 the cache `<data dir>/cache/model-sha256.json` (keyed by path, checked against size and mtime), or
 hashes the file once and stores the result.
 
-**Normalization.** whisper.cpp's `-ojf` output gives `offsets.from`/`offsets.to` in milliseconds.
-dousub shifts them by `offset_ms`, drops empty text, Whisper special tokens (`[_BEG_]`, `[_TT_…]`)
+**Normalization.** For known models dousub runs whisper-cli with DTW token alignment
+(`-dtw <preset> -nfa`, setting `dtw`, default `auto`). Each token in the `-ojf` output then
+carries `t_dtw` (10 ms units), which lands within a few hundred ms of the spoken word. dousub
+builds **one cue per sentence** from those times: it splits at sentence-final punctuation
+(`。？！?!…`), at pauses over 900 ms, and at commas once a cue passes 28 characters. A cue starts
+150 ms before its first word and ends 350 ms after its last. Without DTW times (unknown model,
+`"dtw": "off"`), cues follow Whisper's own segments (`offsets.from`/`offsets.to`), which are
+often long and can start inside leading silence. In both cases dousub shifts times by `offset_ms`, drops empty text, Whisper special tokens (`[_BEG_]`, `[_TT_…]`)
 and pure markers (`[BLANK_AUDIO]`, `[MUSIC]`, `(音乐)`, `♪`), sorts the cues, drops cues that start
 after the end of the media, clamps end times to the duration and trims each cue so it ends no
 later than the next one starts. Every draft cue has `target_text: ""`. An empty result is not an
