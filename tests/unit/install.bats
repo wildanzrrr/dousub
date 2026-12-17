@@ -664,3 +664,39 @@ data_dir() {
   [ "$status" -eq 0 ]
   [ "$(cat "${HOME}/.local/bin/dousub")" = mine ]
 }
+
+# --- doctor at the end of the install --------------------------------------
+
+@test "an install with a model ends with a passing doctor --smoke" {
+  require_curl
+  fake_release
+  unset DOUSUB_MODEL
+  export DOUSUB_STUB_INSTALLED="${INSTALL_APT_PACKAGES[*]}"
+  run "${DOUSUB_ROOT}/install.sh" --yes --model-file "${FAKE_MODEL}" \
+    --whisper-bin "${DOUSUB_ROOT}/tests/mocks/whisper-cli"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"dousub doctor --smoke"* ]]
+  [[ "$output" == *"ok    smoke"* ]]
+  [[ "$output" == *"ok    model-sha256     verified (marker)"* ]]
+  [ -L "$(data_dir)/current" ]
+}
+
+@test "a failing doctor --smoke keeps the previous installation" {
+  require_curl
+  run_install
+  [ "$status" -eq 0 ]
+  local v
+  v="$(cat "${DOUSUB_ROOT}/VERSION")"
+  touch "$(data_dir)/app/${v}/previous-copy"
+  fake_release
+  unset DOUSUB_MODEL
+  export DOUSUB_MOCK_WHISPER_FAIL=1
+  run "${DOUSUB_ROOT}/install.sh" --yes --model-file "${FAKE_MODEL}" \
+    --whisper-bin "${DOUSUB_ROOT}/tests/mocks/whisper-cli"
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [[ "$output" == *"current installation is unchanged"* ]]
+  [ -e "$(data_dir)/app/${v}/previous-copy" ]
+  [ ! -e "$(data_dir)/app/${v}.new" ]
+  run "${HOME}/.local/bin/dousub" --version
+  [ "$output" = "dousub ${v}" ]
+}
