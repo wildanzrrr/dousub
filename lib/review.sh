@@ -851,3 +851,190 @@ EOF
   fi
   return "${rc}"
 }
+
+# ---------------------------------------------------------------------------
+# dousub finalize
+# ---------------------------------------------------------------------------
+
+# finalize_ready_jobs WS: PREPARED jobs with an accepted review, or with a
+# Review/<id>/reviewed.json that has not been submitted yet. Oldest first.
+finalize_ready_jobs() {
+  local ws="$1" id
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] || continue
+    if [[ -f "$(review_accepted_path "${ws}" "${id}")" || -f "$(review_pending_path "${ws}" "${id}")" ]]; then
+      printf '%s\n' "${id}"
+    fi
+  done < <(job_list "${ws}" "${S_PREPARED}")
+}
+
+# _finalize_attention WS ID ERROR RECOVERY: record a failed finalize.
+_finalize_attention() {
+  job_set_state "$1" "$2" "${S_NEEDS_ATTENTION}" "finalize failed" "$3" "$4"
+  log_error "job $2: $3"
+}
+
+# _finalize_locked WS ID: import a pending review if needed, validate, publish
+# to Output/<output_name>/ and mark the job COMPLETED. Validation and publish
+# failures move the job to NEEDS_ATTENTION and return E_VALIDATION. Prints
+# {job_id, ok, state, dir, files, warnings} as compact JSON on success.
+# Runs under the work lock.
+_finalize_locked() {
+  local ws="$1" id="$2" state accepted pending
+  state="$(job_get "${ws}" "${id}" .state)" || return
+  case "${state}" in
+    "${S_PREPARED}" | "${S_NEEDS_ATTENTION}" | "${S_PENDING_REVIEW}") ;;
+    "${S_COMPLETED}")
+      die "${E_STATE}" "job ${id} is already COMPLETED (published to $(job_get "${ws}" "${id}" '.published.dir // "?"'))"
+      ;;
+    *) die "${E_STATE}" "job ${id} is ${state}; only a reviewed job can be finalized" ;;
+  esac
+  accepted="$(review_accepted_path "${ws}" "${id}")"
+  pending="$(review_pending_path "${ws}" "${id}")"
+
+  if [[ ! -f "${accepted}" ]]; then
+    [[ -f "${pending}" ]] ||
+      die "${E_NOT_FOUND}" "job ${id} has no review yet (write ${pending} or run: dousub review submit ${id} FILE)"
+    log_info "job ${id}: importing ${pending}"
+    local irc=0
+    _review_submit_locked "${ws}" "${id}" "${pending}" 0 >/dev/null || irc=$?
+    ((irc == 0)) || return "${irc}"
+  fi
+
+  local recorded
+  recorded="$(job_get "${ws}" "${id}" .review_sha256)" || return
+  if [[ -n "${recorded}" && "$(sha256_file "${accepted}")" != "${recorded}" ]]; then
+    _finalize_attention "${ws}" "${id}" "accepted review changed since it was submitted" \
+      "resubmit the review: dousub review submit ${id} FILE --replace"
+    return "${E_VALIDATION}"
+  fi
+
+  local result vrc=0
+  result="$(subs_validate_review "${accepted}" "$(job_file "${ws}" "${id}")" "$(review_draft_path "${ws}" "${id}")")" || vrc=$?
+  if ((vrc == E_VALIDATION)); then
+    _finalize_attention "${ws}" "${id}" "review rejected: $(review_error_summary "${result}")" \
+      "fix the review and run: dousub review submit ${id} FILE --replace"
+    return "${E_VALIDATION}"
+  fi
+  ((vrc == 0)) || return "${vrc}"
+
+  local name warnings prc=0
+  name="$(job_get "${ws}" "${id}" '.output_name // .input.stem')" || return
+  warnings="$(jq -c '.warnings' <<<"${result}")"
+  if ! subs_output_name_valid "${name}"; then
+    _finalize_attention "${ws}" "${id}" "job has no safe output name: '${name}'" "fix output_name in the job record"
+    return "${E_VALIDATION}"
+  fi
+  _review_run_job subs_publish "$(job_file "${ws}" "${id}")" "${accepted}" "$(ws_output_dir "${ws}")" \
+    "${name}" "${warnings}" || prc=$?
+  if ((prc != 0)); then
+    local recovery="dousub finalize ${id}"
+    if ((prc == E_STATE)); then
+      recovery="move Output/${name} aside, then run: dousub finalize ${id}"
+    fi
+    _finalize_attention "${ws}" "${id}" "publication failed: ${_REVIEW_ERR}" "${recovery}"
+    return "${E_VALIDATION}"
+  fi
+
+  local published="${_REVIEW_OUT}"
+  job_update "${ws}" "${id}" '.published = ($p + {at: $__now}) | .warnings = $w | .stage = "finalize"' \
+    --argjson p "${published}" --argjson w "${warnings}"
+  job_set_state "${ws}" "${id}" "${S_COMPLETED}" "published"
+  jq -c --arg id "${id}" --argjson w "${warnings}" \
+    '{job_id: $id, ok: true, state: "COMPLETED", dir: .dir, files: .files, warnings: ($w | length)}' <<<"${published}"
+}
+
+# dousub finalize JOB_ID | --ready
+cmd_finalize() {
+  local want="" ready=0
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        cat <<'EOF'
+Usage: dousub finalize JOB_ID | --ready [--json]
+
+Validate each job's review and publish Output/<name>/ with
+  <name>.<source>.srt  <name>.<target>.srt  <name>.bilingual.srt  review.json
+The bilingual file shows the target language above the source.
+
+--ready finalizes every PREPARED job that has an accepted review or a
+Review/<job_id>/reviewed.json (imported through `review submit` first).
+A failing job becomes NEEDS_ATTENTION with the reasons and the next jobs still
+run. Existing output is never overwritten.
+
+Prints per-job results and a summary, or {completed, failed, jobs} with --json.
+Exit status: 0 when every job was published, 5 when any failed.
+EOF
+        return 0
+        ;;
+      --ready) ready=1 ;;
+      --json) DOUSUB_JSON=1 ;;
+      -*) die "${E_USAGE}" "finalize: unknown option $1" ;;
+      *)
+        [[ -z "${want}" ]] || die "${E_USAGE}" "finalize: only one JOB_ID is accepted"
+        want="$1"
+        ;;
+    esac
+    shift
+  done
+  if [[ -n "${want}" && "${ready}" == 1 ]] || [[ -z "${want}" && "${ready}" == 0 ]]; then
+    die "${E_USAGE}" "usage: dousub finalize JOB_ID | --ready"
+  fi
+  local ws id
+  ws="$(workspace_require)" || exit "$?"
+  config_load
+  local -a ids=()
+  if [[ -n "${want}" ]]; then
+    id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+    ids=("${id}")
+  else
+    mapfile -t ids < <(finalize_ready_jobs "${ws}")
+    if ((${#ids[@]} == 0)); then
+      if _review_json_mode; then
+        jq -n '{completed: 0, failed: 0, jobs: []}'
+      else
+        printf 'nothing ready to finalize\n'
+      fi
+      return 0
+    fi
+  fi
+
+  local -a results=()
+  local completed=0 failed=0 rc=0 last_rc=0 err
+  for id in "${ids[@]}"; do
+    rc=0
+    _review_run_job with_lock "$(job_lock_path "${ws}" "${id}")" _finalize_locked "${ws}" "${id}" || rc=$?
+    if ((rc == 0)); then
+      completed=$((completed + 1))
+      results+=("${_REVIEW_OUT}")
+    else
+      failed=$((failed + 1))
+      last_rc="${rc}"
+      err="$(job_get "${ws}" "${id}" .error)" || err=""
+      if [[ "$(job_get "${ws}" "${id}" .state)" != "${S_NEEDS_ATTENTION}" || -z "${err}" ]]; then
+        err="${_REVIEW_ERR}"
+      fi
+      results+=("$(jq -c --arg err "${err}" '{job_id: .job_id, ok: false, state: .state, error: $err,
+        recovery: (if .state == "NEEDS_ATTENTION" then .recovery else null end)}' "$(job_file "${ws}" "${id}")")")
+    fi
+  done
+
+  local summary
+  summary="$(printf '%s\n' "${results[@]}" | jq -s --argjson c "${completed}" --argjson f "${failed}" \
+    '{completed: $c, failed: $f, jobs: .}')"
+  if _review_json_mode; then
+    printf '%s\n' "${summary}"
+  else
+    jq -r '.jobs[]
+      | if .ok then "completed  \(.job_id)  \(.dir)"
+        else "failed     \(.job_id)  \(.state): \(.error)\(if .recovery then "\n           next: \(.recovery)" else "" end)"
+        end' <<<"${summary}"
+    printf 'finalize: %d completed, %d failed\n' "${completed}" "${failed}"
+  fi
+  ((failed == 0)) && return 0
+  # A single job keeps its own exit status (for example E_STATE or E_LOCKED).
+  if [[ -n "${want}" ]]; then
+    return "${last_rc}"
+  fi
+  return "${E_VALIDATION}"
+}
