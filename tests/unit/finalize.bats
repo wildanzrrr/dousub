@@ -140,6 +140,18 @@ submitted_job() {
   [ "$output" = "nothing ready to finalize" ]
 }
 
+@test "finalize --ready imports a review for a job still in PENDING_REVIEW" {
+  local id
+  id="$(make_pending_job)"
+  [ "$(job_get "${WS}" "${id}" .state)" = PENDING_REVIEW ]
+  mkdir -p "${WS}/Review/${id}"
+  make_review_for "${id}" >"${WS}/Review/${id}/reviewed.json"
+  run --separate-stderr dousub --json finalize --ready
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .completed <<<"$output")" = 1 ]
+  [ "$(job_get "${WS}" "${id}" .state)" = COMPLETED ]
+}
+
 @test "finalize JOB_ID imports Review/<id>/reviewed.json" {
   local id
   id="$(make_pending_job)"
