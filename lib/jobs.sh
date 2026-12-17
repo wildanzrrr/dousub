@@ -1,2 +1,201 @@
 # shellcheck shell=bash
-# lib/jobs.sh: placeholder
+# lib/jobs.sh: job records, IDs, state machine and the queue commands.
+#
+# Job layout: <workspace>/.dousub/jobs/<job_id>/
+#   job.json         authoritative job record (see docs/json-contract.md)
+#   raw.json raw.srt whisper output (never modified after transcription)
+#   draft.json       normalized draft
+#   reviewed.json    accepted review (written only by `review submit`/import)
+#   processing.log   stderr of external tools
+#   job.lock         work lock (held while a stage runs; non-blocking)
+#   .record.lock     short read-modify-write lock for job.json (blocking)
+
+readonly JOB_ID_RE='^[a-f0-9]{16}$'
+readonly JOB_STATES="QUEUED TRANSCRIBING PENDING_REVIEW PREPARED COMPLETED NEEDS_ATTENTION FAILED"
+
+# Allowed transitions: "FROM:TO1,TO2,...". Same-state updates are always allowed.
+readonly JOB_TRANSITIONS="
+QUEUED:TRANSCRIBING,FAILED
+TRANSCRIBING:PENDING_REVIEW,NEEDS_ATTENTION,FAILED,QUEUED
+PENDING_REVIEW:PREPARED,NEEDS_ATTENTION,FAILED
+PREPARED:COMPLETED,NEEDS_ATTENTION,PENDING_REVIEW
+NEEDS_ATTENTION:PREPARED,PENDING_REVIEW,QUEUED,COMPLETED
+FAILED:QUEUED,TRANSCRIBING
+COMPLETED:
+"
+
+# job_id_compute VIDEO_SHA256 SOURCE TARGET MODEL_SHA256: 16-hex job ID derived
+# from content and the settings that change the transcript.
+job_id_compute() {
+  local id
+  id="$(sha256_string "dousub-job-v1:$1:$2:$3:$4")"
+  printf '%s\n' "${id:0:16}"
+}
+
+# job_id_valid ID
+job_id_valid() {
+  [[ "$1" =~ ${JOB_ID_RE} ]]
+}
+
+# job_state_valid STATE
+job_state_valid() {
+  [[ " ${JOB_STATES} " == *" $1 "* ]]
+}
+
+# job_transition_allowed FROM TO
+job_transition_allowed() {
+  local from="$1" to="$2" line allowed
+  [[ "${from}" == "${to}" ]] && return 0
+  while IFS= read -r line; do
+    [[ "${line}" == "${from}:"* ]] || continue
+    allowed=",${line#*:},"
+    [[ "${allowed}" == *",${to},"* ]] && return 0
+    return 1
+  done <<<"${JOB_TRANSITIONS}"
+  return 1
+}
+
+job_dir() { printf '%s/%s\n' "$(ws_jobs_dir "$1")" "$2"; }
+job_file() { printf '%s/job.json\n' "$(job_dir "$1" "$2")"; }
+job_lock_path() { printf '%s/job.lock\n' "$(job_dir "$1" "$2")"; }
+
+# job_exists WS ID
+job_exists() {
+  job_id_valid "$2" && [[ -f "$(job_file "$1" "$2")" ]]
+}
+
+# job_resolve WS ID_OR_PREFIX: print the full job ID for an ID or a unique
+# prefix (>= 4 hex chars). Dies with E_NOT_FOUND or E_USAGE.
+job_resolve() {
+  local ws="$1" want="$2"
+  [[ "${want}" =~ ^[a-f0-9]{4,16}$ ]] || die "${E_USAGE}" "invalid job ID: ${want}"
+  if job_exists "${ws}" "${want}"; then
+    printf '%s\n' "${want}"
+    return 0
+  fi
+  local -a matches=()
+  local d
+  for d in "$(ws_jobs_dir "${ws}")/${want}"*/; do
+    [[ -f "${d}job.json" ]] || continue
+    d="${d%/}"
+    matches+=("${d##*/}")
+  done
+  case "${#matches[@]}" in
+    0) die "${E_NOT_FOUND}" "no job matches ${want}" ;;
+    1) printf '%s\n' "${matches[0]}" ;;
+    *) die "${E_USAGE}" "job ID prefix ${want} is ambiguous (${matches[*]})" ;;
+  esac
+}
+
+# job_read WS ID: print job.json.
+job_read() {
+  local f
+  f="$(job_file "$1" "$2")"
+  [[ -f "${f}" ]] || die "${E_NOT_FOUND}" "job not found: $2"
+  jq -e . "${f}" 2>/dev/null || die "${E_STATE}" "corrupt job record: ${f}"
+}
+
+# job_get WS ID FILTER: print a raw field from job.json ('' for null).
+job_get() {
+  job_read "$1" "$2" >/dev/null
+  jq -r "($3) | if . == null then empty else . end" "$(job_file "$1" "$2")"
+}
+
+# job_create WS ID JOB_JSON: write a new job record. Fails with E_STATE if it exists.
+job_create() {
+  local ws="$1" id="$2" json="$3" dir
+  job_id_valid "${id}" || die "${E_USAGE}" "invalid job ID: ${id}"
+  dir="$(job_dir "${ws}" "${id}")"
+  mkdir -p -- "${dir}"
+  _job_record_locked "${ws}" "${id}" _job_create_unlocked "${ws}" "${id}" "${json}"
+}
+
+_job_create_unlocked() {
+  local ws="$1" id="$2" json="$3" now f
+  f="$(job_file "${ws}" "${id}")"
+  [[ ! -e "${f}" ]] || die "${E_STATE}" "job already exists: ${id}"
+  now="$(now_iso)"
+  jq -e --arg id "${id}" --arg now "${now}" --argjson v "${DOUSUB_SCHEMA_VERSION}" '
+    . + {schema_version: $v, job_id: $id}
+    | .state = (.state // "QUEUED")
+    | .created_at = (.created_at // $now)
+    | .updated_at = $now
+    | .attempts = (.attempts // 0)
+    | .error = (.error // null)
+    | .recovery = (.recovery // null)
+    | .history = ((.history // []) + [{at: $now, state: .state, note: "created"}])
+  ' <<<"${json}" | atomic_write "${f}"
+}
+
+# _job_record_locked WS ID CMD...: run CMD holding the blocking record lock.
+_job_record_locked() {
+  local ws="$1" id="$2" lock fd rc=0
+  shift 2
+  lock="$(job_dir "${ws}" "${id}")/.record.lock"
+  mkdir -p -- "$(dirname -- "${lock}")"
+  exec {fd}>>"${lock}"
+  if ! flock -w 30 "${fd}"; then
+    exec {fd}>&-
+    die "${E_LOCKED}" "timed out waiting for job record lock: ${id}"
+  fi
+  ("$@") || rc=$?
+  exec {fd}>&-
+  return "${rc}"
+}
+
+# job_update WS ID JQ_FILTER [jq args...]: atomically apply a jq filter to
+# job.json and bump updated_at. Extra args are passed to jq before the filter,
+# e.g. job_update "$ws" "$id" '.draft_sha256 = $d' --arg d "$sha".
+job_update() {
+  local ws="$1" id="$2" filter="$3"
+  shift 3
+  job_read "${ws}" "${id}" >/dev/null
+  _job_record_locked "${ws}" "${id}" _job_update_unlocked "${ws}" "${id}" "${filter}" "$@"
+}
+
+_job_update_unlocked() {
+  local ws="$1" id="$2" filter="$3" f out
+  shift 3
+  f="$(job_file "${ws}" "${id}")"
+  out="$(jq -e "$@" --arg __now "$(now_iso)" "(${filter}) | .updated_at = \$__now" "${f}")" ||
+    die "${E_GENERAL}" "failed to update job ${id}"
+  printf '%s\n' "${out}" | atomic_write "${f}"
+}
+
+# job_set_state WS ID STATE [NOTE] [ERROR] [RECOVERY]: transition with history.
+# ERROR/RECOVERY are recorded for FAILED and NEEDS_ATTENTION and cleared otherwise.
+job_set_state() {
+  local ws="$1" id="$2" to="$3" note="${4:-}" err="${5:-}" rec="${6:-}" from
+  job_state_valid "${to}" || die "${E_GENERAL}" "internal: invalid state ${to}"
+  from="$(job_get "${ws}" "${id}" .state)"
+  job_transition_allowed "${from}" "${to}" ||
+    die "${E_STATE}" "job ${id}: cannot move from ${from} to ${to}"
+  job_update "${ws}" "${id}" '
+    .state = $to
+    | .error = (if ($to == "FAILED" or $to == "NEEDS_ATTENTION") and $err != "" then $err
+                elif ($to == "FAILED" or $to == "NEEDS_ATTENTION") then .error
+                else null end)
+    | .recovery = (if ($to == "FAILED" or $to == "NEEDS_ATTENTION") and $rec != "" then $rec
+                   elif ($to == "FAILED" or $to == "NEEDS_ATTENTION") then .recovery
+                   else null end)
+    | .history += [{at: $__now, state: $to, note: (if $note == "" then null else $note end)}]
+  ' --arg to "${to}" --arg note "${note}" --arg err "${err}" --arg rec "${rec}" || return "$?"
+  log_debug "job ${id}: ${from} -> ${to}${note:+ (${note})}"
+}
+
+# job_list WS [STATE...]: print job IDs (oldest first), optionally filtered by state.
+job_list() {
+  local ws="$1" dir
+  shift
+  dir="$(ws_jobs_dir "${ws}")"
+  [[ -d "${dir}" ]] || return 0
+  local -a files=()
+  mapfile -d '' files < <(find "${dir}" -mindepth 2 -maxdepth 2 -name job.json -type f -print0)
+  ((${#files[@]})) || return 0
+  local states_json
+  states_json="$(jq -cn '$ARGS.positional' --args "$@")"
+  jq -r --argjson want "${states_json}" -s '
+    map(select(($want | length) == 0 or (.state as $s | $want | index($s))))
+    | sort_by(.created_at, .job_id) | .[].job_id
+  ' "${files[@]}"
+}
