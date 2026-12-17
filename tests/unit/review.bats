@@ -114,3 +114,134 @@ setup() {
   [ "$status" -eq 0 ]
   [[ "$output" == *"Usage: dousub review next"* ]]
 }
+
+# ---------------------------------------------------------------------------
+# review evidence
+# ---------------------------------------------------------------------------
+
+# assert_jpeg FILE: the file decodes as a JPEG image.
+assert_jpeg() {
+  [ "$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name -of csv=p=0 "$1")" = mjpeg ]
+}
+
+@test "review_contact_plan caps the tile count for long videos" {
+  [ "$(review_contact_plan 3000 1)" = '{"rate":"1","tiles":3,"cols":3,"rows":1}' ]
+  [ "$(review_contact_plan 20000 1)" = '{"rate":"1","tiles":20,"cols":6,"rows":4}' ]
+  [ "$(review_contact_plan 600000 1)" = '{"rate":"60/600","tiles":60,"cols":6,"rows":10}' ]
+  [ "$(review_contact_plan 10000 0.5 | jq -c '[.rate, .tiles]')" = '["0.5",5]' ]
+  [ "$(review_contact_plan 3000 bogus | jq -r .rate)" = 1 ]
+}
+
+@test "review evidence writes frames, audio, a contact sheet and index.json" {
+  local id
+  id="$(make_pending_job)"
+  run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq 0 ]
+  local ev
+  ev="$(job_dir "${WS}" "${id}")/evidence"
+  [ "$output" = "${ev}" ]
+  local n
+  for n in 001 002 003; do
+    assert_jpeg "${ev}/cue-${n}.jpg"
+    [ "$(ffprobe -v error -show_entries stream=sample_rate,channels -of csv=p=0 "${ev}/cue-${n}.wav")" = "16000,1" ]
+  done
+  assert_jpeg "${ev}/contact.jpg"
+  # Three seconds at one frame per second: three 240x180 tiles in one row.
+  [ "$(ffprobe -v error -show_entries stream=width,height -of csv=p=0 "${ev}/contact.jpg")" = "720,180" ]
+  [ ! -e "${ev}/cue-004.jpg" ]
+  # Cue 1 is 200-1200 ms: the snippet spans 0-1500 ms (start clamped at 0).
+  local secs
+  secs="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "${ev}/cue-001.wav")"
+  awk -v d="${secs}" 'BEGIN { exit !(d > 1.4 && d < 1.6) }'
+  # Cue 3 is 2400-2900 ms in a 3000 ms video: 2100-3000 ms (end clamped).
+  secs="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "${ev}/cue-003.wav")"
+  awk -v d="${secs}" 'BEGIN { exit !(d > 0.8 && d < 1.0) }'
+  jq -e --arg id "${id}" '
+    .job_id == $id and .contact_sheet == "contact.jpg" and (.cues | length) == 3
+    and .cues[0] == {n: 1, start_ms: 200, end_ms: 1200, source_text: "大师，还记得我吗？",
+                     frame: "cue-001.jpg", audio: "cue-001.wav"}
+    and ([.cues[].n] == [1, 2, 3])
+  ' "${ev}/index.json"
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+  # Nothing is left behind in the job directory.
+  run find "$(job_dir "${WS}" "${id}")" -maxdepth 1 -name '.evidence*'
+  [ -z "$output" ]
+}
+
+@test "review evidence frames are at most 720 px on the long side" {
+  local id ev
+  id="$(make_pending_job)"
+  ffmpeg -nostdin -v error -y -f lavfi -i "testsrc=size=1080x1920:rate=10:duration=3" \
+    -f lavfi -i "sine=frequency=440:sample_rate=16000:duration=3" -map 0:v -map 1:a \
+    -c:v libx264 -preset ultrafast -pix_fmt yuv420p -c:a aac -shortest "${WS}/tall.mp4"
+  job_update "${WS}" "${id}" '.input.path = $p | .input.sha256 = $s' \
+    --arg p "${WS}/tall.mp4" --arg s "$(sha256_file "${WS}/tall.mp4")"
+  dousub -q review evidence "${id}" >/dev/null
+  ev="$(job_dir "${WS}" "${id}")/evidence"
+  [ "$(ffprobe -v error -show_entries stream=width,height -of csv=p=0 "${ev}/cue-001.jpg")" = "405,720" ]
+}
+
+@test "review evidence is idempotent unless --force" {
+  local id ev before
+  id="$(make_pending_job)"
+  dousub -q review evidence "${id}" >/dev/null
+  ev="$(job_dir "${WS}" "${id}")/evidence"
+  before="$(stat -c %i:%Y "${ev}/index.json")"
+  touch -d '2020-01-01' "${ev}/cue-001.jpg"
+  run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq 0 ]
+  [[ "$stderr" == *"already extracted"* ]]
+  [ "$(stat -c %i:%Y "${ev}/index.json")" = "${before}" ]
+  [ "$(stat -c %Y "${ev}/cue-001.jpg")" = "$(date -d '2020-01-01' +%s)" ]
+  run --separate-stderr dousub review evidence "${id}" --force
+  [ "$status" -eq 0 ]
+  [ "$(stat -c %Y "${ev}/cue-001.jpg")" != "$(date -d '2020-01-01' +%s)" ]
+  assert_jpeg "${ev}/cue-001.jpg"
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+}
+
+@test "review evidence for a draft with zero cues writes only the contact sheet" {
+  local id ev
+  id="$(make_pending_job "quiet.mp4" 3 '[]')"
+  run --separate-stderr dousub --json review evidence "${id}"
+  [ "$status" -eq 0 ]
+  ev="$(job_dir "${WS}" "${id}")/evidence"
+  jq -e --arg ev "${ev}" '.evidence_dir == $ev and .state == "PREPARED"
+    and .index.cues == [] and .index.contact_sheet == "contact.jpg"' <<<"$output"
+  assert_jpeg "${ev}/contact.jpg"
+  run find "${ev}" -name 'cue-*'
+  [ -z "$output" ]
+}
+
+@test "review evidence --json is pure JSON and review next reports the dir" {
+  local id
+  id="$(make_pending_job)"
+  run --separate-stderr dousub --json review evidence "${id}"
+  [ "$status" -eq 0 ]
+  jq -e --arg id "${id}" '.job_id == $id and (.index.cues | length) == 3
+    and (.index_path | endswith("/evidence/index.json"))' <<<"$output"
+  run --separate-stderr dousub --json review next
+  [ "$(jq -r .evidence_dir <<<"$output")" = "$(job_dir "${WS}" "${id}")/evidence" ]
+}
+
+@test "review evidence refuses a changed video, a busy job and a job without a draft" {
+  local id
+  id="$(make_pending_job)"
+  printf 'x' >>"${WS}/Input/clip 抽奖.mp4"
+  run --separate-stderr dousub review evidence "${id}"
+  [ "$status" -eq "${E_INPUT}" ]
+  [ ! -e "$(job_dir "${WS}" "${id}")/evidence" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PENDING_REVIEW ]
+
+  exec {fd}>>"$(job_lock_path "${WS}" "${id}")"
+  flock -n "${fd}"
+  run --separate-stderr dousub review evidence "${id}"
+  exec {fd}>&-
+  [ "$status" -eq "${E_LOCKED}" ]
+
+  job_create "${WS}" 0123456789abcdef '{"input":{"name":"q.mp4"}}'
+  run --separate-stderr dousub review evidence 0123456789abcdef
+  [ "$status" -eq "${E_STATE}" ]
+  run dousub review evidence
+  [ "$status" -eq "${E_USAGE}" ]
+}
