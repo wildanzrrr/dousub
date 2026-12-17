@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stub sudo for installer tests: logs argv, then runs the command unprivileged.
+# DOUSUB_STUB_SUDO=password makes `sudo -n` fail as if a password were needed.
+set -Eeuo pipefail
+printf 'sudo %s\n' "$*" >>"${DOUSUB_STUB_LOG:-/dev/null}"
+if [[ "${1:-}" == -n ]]; then
+  shift
+  if [[ "${DOUSUB_STUB_SUDO:-ok}" == password ]]; then
+    echo "sudo: a password is required" >&2
+    exit 1
+  fi
+fi
+exec "$@"

@@ -170,3 +170,61 @@ setup() {
   [[ "$output" == *"${HOME}/.local/bin/dousub"* ]]
   [[ "$output" == *"skills/media/dousub"* ]]
 }
+
+# --- apt -------------------------------------------------------------------
+
+@test "missing packages are computed with dpkg-query" {
+  export DOUSUB_STUB_INSTALLED="${INSTALL_APT_PACKAGES[*]}"
+  DOUSUB_STUB_INSTALLED="${DOUSUB_STUB_INSTALLED/ jq / }"
+  DOUSUB_STUB_INSTALLED="${DOUSUB_STUB_INSTALLED/ cmake/}"
+  run install_missing_packages
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf 'jq\ncmake')" ]
+  grep -q 'dpkg-query -W -f=${Status} jq' "${DOUSUB_STUB_LOG}"
+}
+
+@test "nothing is installed when all packages are present" {
+  export DOUSUB_STUB_INSTALLED="${INSTALL_APT_PACKAGES[*]}"
+  run install_missing_packages
+  [ -z "$output" ]
+  install_apt_install
+  [ ! -e "${DOUSUB_STUB_LOG}" ] || ! grep -q apt-get "${DOUSUB_STUB_LOG}"
+}
+
+@test "as root apt-get runs directly" {
+  export DOUSUB_TEST_EUID=0
+  run install_apt_install jq cmake
+  [ "$status" -eq 0 ]
+  grep -qx 'apt-get update' "${DOUSUB_STUB_LOG}"
+  grep -qx 'apt-get install -y --no-install-recommends jq cmake' "${DOUSUB_STUB_LOG}"
+  run ! grep -q '^sudo' "${DOUSUB_STUB_LOG}"
+}
+
+@test "a normal user installs packages with sudo -n" {
+  run install_apt_install jq
+  [ "$status" -eq 0 ]
+  grep -qx 'sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends jq' "${DOUSUB_STUB_LOG}"
+}
+
+@test "without passwordless sudo the exact deps-only command is printed" {
+  export DOUSUB_STUB_SUDO=password
+  run install_apt_install jq
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [[ "$output" == *"sudo bash ${DOUSUB_ROOT}/install.sh --deps-only"* ]]
+  run ! grep -q '^apt-get' "${DOUSUB_STUB_LOG}"
+}
+
+@test "a failing apt-get is a dependency error" {
+  export DOUSUB_TEST_EUID=0 DOUSUB_STUB_APT_RC=100
+  run install_apt_install jq
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+}
+
+@test "install.sh --deps-only as root installs packages and stops" {
+  export DOUSUB_TEST_EUID=0 DOUSUB_STUB_INSTALLED="bash coreutils"
+  run "${DOUSUB_ROOT}/install.sh" --deps-only --yes
+  [ "$status" -eq 0 ]
+  grep -q '^apt-get install -y --no-install-recommends .*build-essential cmake$' "${DOUSUB_STUB_LOG}"
+  [[ "$output" == *"as your normal user"* ]]
+  [ ! -e "${XDG_DATA_HOME}/dousub/app" ]
+}

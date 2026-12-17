@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Stub apt-get for installer tests: logs argv, exits DOUSUB_STUB_APT_RC (0).
+set -Eeuo pipefail
+printf 'apt-get %s\n' "$*" >>"${DOUSUB_STUB_LOG:-/dev/null}"
+exit "${DOUSUB_STUB_APT_RC:-0}"

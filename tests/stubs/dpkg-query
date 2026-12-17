@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Stub dpkg-query for installer tests. Packages listed (space separated) in
+# DOUSUB_STUB_INSTALLED report "install ok installed"; others are unknown.
+set -Eeuo pipefail
+printf 'dpkg-query %s\n' "$*" >>"${DOUSUB_STUB_LOG:-/dev/null}"
+pkg="${!#}"
+case " ${DOUSUB_STUB_INSTALLED:-} " in
+  *" ${pkg} "*) printf 'install ok installed' ;;
+  *)
+    printf 'dpkg-query: no packages found matching %s\n' "${pkg}" >&2
+    exit 1
+    ;;
+esac
