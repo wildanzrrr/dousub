@@ -22,6 +22,8 @@ while (($#)); do
     -f | --file) file="$2"; shift ;;
     -of | --output-file) of="$2"; shift ;;
     -osrt | --output-srt) osrt=1 ;;
+    -dtw | --dtw) shift ;;
+    -nfa | --no-flash-attn) ;;
     -ojf | --output-json-full) ojf=1 ;;
     -t | --threads | --prompt | -bs | --beam-size | -bo | --best-of | -ml | --max-len | -mc | --max-context) shift ;;
     *) ;;
