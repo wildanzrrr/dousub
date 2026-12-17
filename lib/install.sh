@@ -37,7 +37,7 @@ a pinned whisper.cpp build, the ggml-large-v3-turbo model, the app under
 $XDG_DATA_HOME/dousub and the launcher ~/.local/bin/dousub.
 
 Options
-  --yes               Unattended: do not ask for confirmation
+  -y, --yes           Unattended: do not ask for confirmation
   --deps-only         Install the APT packages and exit (run as root on
                       systems without sudo, then rerun as your user)
   --model-file PATH   Import an existing ggml-large-v3-turbo.bin after
@@ -52,8 +52,10 @@ Options
   --purge-models      With --uninstall, also delete downloaded models
   -h, --help          Show this help
 
-Never run the per-user install as root. Exit codes: 0 ok, 2 usage,
-3 dependency, 5 checksum or verification failure.
+Never run the per-user install as root. Exit codes: 0 ok, 1 declined or
+general error, 2 usage, 3 dependency, 4 bad manifest or URL, 5 checksum or
+verification failure, 6 another install is running, 7 --model-file not found,
+8 an existing launcher is not a symlink.
 EOF
 }
 
