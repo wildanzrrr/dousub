@@ -289,3 +289,74 @@ seg() {
   run transcribe_build_draft "$(fixture contracts/job.json)" 'not json'
   [ "$status" -eq "${E_INPUT}" ]
 }
+
+# ---------------------------------------------------------------------------
+# DTW token timestamps -> one cue per sentence
+# ---------------------------------------------------------------------------
+
+@test "transcribe_dtw_for maps model files to presets and honours dtw=off" {
+  [ "$(transcribe_dtw_for /m/ggml-large-v3-turbo.bin)" = large.v3.turbo ]
+  [ "$(transcribe_dtw_for ggml-large-v3.bin)" = large.v3 ]
+  [ "$(transcribe_dtw_for ggml-small.en.bin)" = small.en ]
+  [ "$(transcribe_dtw_for ggml-tiny.bin)" = tiny ]
+  [ -z "$(transcribe_dtw_for custom-model.bin)" ]
+  config_set_flag dtw off
+  config_load
+  [ -z "$(transcribe_dtw_for ggml-large-v3-turbo.bin)" ]
+}
+
+@test "transcribe_run passes -dtw and -nfa only when a preset is given" {
+  local wav="${BATS_TEST_TMPDIR}/a.wav" log="${BATS_TEST_TMPDIR}/argv"
+  printf 'RIFF' >"${wav}"
+  DOUSUB_MOCK_WHISPER_LOG="${log}" transcribe_run "${wav}" "${BATS_TEST_TMPDIR}/r" zh "${DOUSUB_MODEL}" 0 "" large.v3.turbo
+  grep -qx -- '-dtw' "${log}"
+  grep -qx -- 'large.v3.turbo' "${log}"
+  grep -qx -- '-nfa' "${log}"
+  : >"${log}"
+  DOUSUB_MOCK_WHISPER_LOG="${log}" transcribe_run "${wav}" "${BATS_TEST_TMPDIR}/r" zh "${DOUSUB_MODEL}"
+  run grep -cx -- '-dtw' "${log}"
+  [ "$output" = 0 ]
+  run transcribe_run "${wav}" "${BATS_TEST_TMPDIR}/r" zh "${DOUSUB_MODEL}" 0 "" 'x;y'
+  [ "$status" -eq "${E_USAGE}" ]
+}
+
+@test "real DTW output is cut into one cue per sentence within 400 ms of the truth" {
+  run transcribe_normalize "$(fixture whisper/real-dtw-turbo.json)" 0 20006
+  [ "$status" -eq 0 ]
+  [ "$(jq length <<<"$output")" = 4 ]
+  [ "$(jq -r '.[0].source_text' <<<"$output")" = "大师,还记得我吗?" ]
+  [ "$(jq -r '.[2].source_text' <<<"$output")" = "你是不是给我下毒了?" ]
+  # Truth from the TTS line boundaries used to build the clip.
+  jq -e '
+    [[5000, 6990], [7990, 11210], [12410, 14340], [16340, 18510]] as $truth
+    | [range(0; 4) as $i
+       | (.[$i].start_ms - $truth[$i][0] | fabs) <= 400
+         and (.[$i].end_ms - $truth[$i][1] | fabs) <= 400]
+    | all' <<<"$output"
+}
+
+@test "DTW cues are shifted by the offset and never overlap" {
+  run transcribe_normalize "$(fixture whisper/real-dtw-turbo.json)" 2000 22006
+  [ "$status" -eq 0 ]
+  jq -e '.[0].start_ms >= 6500 and .[0].start_ms <= 7400' <<<"$output"
+  jq -e '[range(1; length) as $i | .[$i - 1].end_ms <= .[$i].start_ms] | all' <<<"$output"
+}
+
+@test "DTW tokens without punctuation are split at long pauses" {
+  local raw="${BATS_TEST_TMPDIR}/raw.json"
+  jq -n '{transcription: [{offsets: {from: 0, to: 9000}, text: "一二三四", tokens: [
+    {text: "[_BEG_]", t_dtw: -1},
+    {text: "一", t_dtw: 100}, {text: "二", t_dtw: 140},
+    {text: "三", t_dtw: 500}, {text: "四", t_dtw: 540}]}]}' >"${raw}"
+  run transcribe_normalize "${raw}" 0 10000
+  [ "$status" -eq 0 ]
+  [ "$(jq -c '[.[].source_text]' <<<"$output")" = '["一二","三四"]' ]
+  [ "$(jq -c '[.[0].start_ms, .[1].start_ms]' <<<"$output")" = '[850,4850]' ]
+}
+
+@test "without DTW times the segment offsets are used as before" {
+  run transcribe_normalize "$(fixture whisper/real-sample.json)" 0 5000
+  [ "$status" -eq 0 ]
+  [ "$(jq length <<<"$output")" = 1 ]
+  [ "$(jq -r '.[0].start_ms' <<<"$output")" = 0 ]
+}
