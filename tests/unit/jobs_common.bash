@@ -24,11 +24,15 @@ jobs_setup() {
 }
 
 whisper_calls() {
-  grep -cx -- -osrt "${DOUSUB_MOCK_WHISPER_LOG}" 2>/dev/null || true
+  local n=0
+  [[ -f "${DOUSUB_MOCK_WHISPER_LOG}" ]] && n="$(grep -cx -- -osrt "${DOUSUB_MOCK_WHISPER_LOG}" || true)"
+  printf '%s\n' "${n}"
 }
 
 ffmpeg_calls() {
-  grep -c . "${FFMPEG_LOG}" 2>/dev/null || true
+  local n=0
+  [[ -f "${FFMPEG_LOG}" ]] && n="$(grep -c . "${FFMPEG_LOG}" || true)"
+  printf '%s\n' "${n}"
 }
 
 # job_for NAME: print the job ID whose input.name is NAME (first match).
