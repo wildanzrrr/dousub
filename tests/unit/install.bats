@@ -578,6 +578,31 @@ data_dir() {
   [ "$(cat "${HOME}/.local/bin/dousub")" = mine ]
 }
 
+@test "--hermes-skill copies the skill into HERMES_HOME/skills/media/dousub" {
+  require_curl
+  local rel="${BATS_TEST_TMPDIR}/rel"
+  make_release "${rel}" "$(cat "${DOUSUB_ROOT}/VERSION")"
+  mkdir -p "${rel}/hermes/skills/dousub/references"
+  printf -- '---\nname: dousub\n---\nnew skill\n' >"${rel}/hermes/skills/dousub/SKILL.md"
+  printf 'ref\n' >"${rel}/hermes/skills/dousub/references/cli.md"
+  export HERMES_HOME="${BATS_TEST_TMPDIR}/hermes home"
+  mkdir -p "${HERMES_HOME}/skills/media/dousub"
+  printf 'old\n' >"${HERMES_HOME}/skills/media/dousub/obsolete.md"
+  run_install --root "${rel}" --hermes-skill
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"Hermes skill installed: ${HERMES_HOME}/skills/media/dousub"* ]]
+  grep -q 'new skill' "${HERMES_HOME}/skills/media/dousub/SKILL.md"
+  [ -f "${HERMES_HOME}/skills/media/dousub/references/cli.md" ]
+  [ ! -e "${HERMES_HOME}/skills/media/dousub/obsolete.md" ]
+}
+
+@test "--hermes-skill without a skill in the release only warns" {
+  install_parse_args --yes --hermes-skill
+  DOUSUB_ROOT="${BATS_TEST_TMPDIR}/empty" run install_hermes_skill
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"no Hermes skill"* ]]
+}
+
 @test "a held install lock makes a second installer fail fast" {
   require_curl
   mkdir -p "$(data_dir)"
