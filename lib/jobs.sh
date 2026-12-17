@@ -861,3 +861,171 @@ cmd_batch() {
     return "${E_GENERAL}"
   fi
 }
+
+# ---------------------------------------------------------------------------
+# dousub status
+# ---------------------------------------------------------------------------
+
+_jobs_usage_status() {
+  cat <<'EOF_USAGE'
+Usage: dousub status [JOB_ID] [--state STATE]
+
+Without JOB_ID: list every job (short ID, state, last update, name, and the
+error or next step when one applies). With --json, print
+  {"workspace", "counts": {STATE: N}, "jobs": [{"job_id", "state", "media_name",
+   "output_name", "updated_at", "error", "recovery", "has_review", "interrupted"}]}
+With JOB_ID (a unique prefix is enough): a readable summary, or the full
+job.json with --json.
+
+Options
+  --state STATE   Only list jobs in STATE (QUEUED, TRANSCRIBING, PENDING_REVIEW,
+                  PREPARED, COMPLETED, NEEDS_ATTENTION, FAILED)
+  -h, --help      Show this help
+
+A TRANSCRIBING job that no process is working on is marked interrupted;
+'dousub retry JOB_ID' or the next batch resumes it.
+EOF_USAGE
+}
+
+# _jobs_has_review WS ID: succeed when a reviewed.json exists for the job.
+_jobs_has_review() {
+  [[ -f "$(job_dir "$1" "$2")/reviewed.json" || -f "$(ws_review_dir "$1")/$2/reviewed.json" ]]
+}
+
+# jobs_status_json WS [STATE]: print the status document (docs/json-contract.md).
+# Counts cover every job; STATE only filters the job list.
+jobs_status_json() {
+  local ws="$1" want="${2:-}" f d id reviewed interrupted
+  local -a files=() rev_ids=() int_ids=() transcribing=()
+  mapfile -d '' files < <(find "$(ws_jobs_dir "${ws}")" -mindepth 2 -maxdepth 2 -name job.json -type f -print0 2>/dev/null)
+  for f in "$(ws_jobs_dir "${ws}")"/*/reviewed.json "$(ws_review_dir "${ws}")"/*/reviewed.json; do
+    [[ -f "${f}" ]] || continue
+    d="${f%/reviewed.json}"
+    rev_ids+=("${d##*/}")
+  done
+  if ((${#files[@]})); then
+    mapfile -t transcribing < <(jq -r 'select(.state == "TRANSCRIBING") | .job_id' "${files[@]}" 2>/dev/null)
+  else
+    files=(/dev/null) # jq -n reads stdin when given no files
+  fi
+  for id in "${transcribing[@]}"; do
+    job_id_valid "${id}" || continue
+    if jobs_lock_free "$(job_lock_path "${ws}" "${id}")"; then
+      int_ids+=("${id}")
+    fi
+  done
+  reviewed="$(jq -cn '$ARGS.positional' --args "${rev_ids[@]}")"
+  interrupted="$(jq -cn '$ARGS.positional' --args "${int_ids[@]}")"
+  jq -n --arg ws "${ws}" --arg want "${want}" --argjson reviewed "${reviewed}" \
+    --argjson interrupted "${interrupted}" --arg states "${JOB_STATES}" '
+    [inputs] | sort_by(.created_at, .job_id) as $all
+    | {
+        workspace: $ws,
+        counts: (reduce $all[] as $j
+                   (($states | split(" ") | map({key: ., value: 0}) | from_entries);
+                    .[$j.state] += 1)),
+        jobs: [ $all[]
+                | select($want == "" or .state == $want)
+                | {job_id, state,
+                   media_name: (.input.name // null),
+                   output_name: (.output_name // null),
+                   updated_at: (.updated_at // null),
+                   error: (.error // null),
+                   recovery: (.recovery // null),
+                   has_review: (.job_id as $id | $reviewed | index($id) != null),
+                   interrupted: (.job_id as $id | $interrupted | index($id) != null)} ]
+      }
+  ' "${files[@]}" || die "${E_STATE}" "a job record under $(ws_jobs_dir "${ws}") is corrupt"
+}
+
+# _jobs_status_table STATUS_JSON: compact human-readable job list.
+_jobs_status_table() {
+  jq -r '
+    def clean: tostring | gsub("[[:cntrl:]]"; "?");
+    def pad($n): clean | . + (" " * ($n - length));
+    if (.jobs | length) == 0 then
+      "No jobs in \(.workspace | clean)."
+    else
+      "ID        STATE            UPDATED               NAME",
+      (.jobs[]
+        | "\(.job_id[0:8])  \(.state | pad(15))  \(.updated_at // "-" | pad(20))  \(.media_name // "-" | clean)"
+          + (if .interrupted then "\n          interrupted: run dousub retry \(.job_id[0:8]) or rerun the batch to resume"
+             elif .error != null then "\n          error: \(.error | clean)"
+               + (if .recovery != null then "\n          next: \(.recovery | clean)" else "" end)
+             else "" end)),
+      "",
+      ((.counts | to_entries | map(select(.value > 0)) | map("\(.value) \(.key)") | join(", ")) as $c
+       | "\(.counts | add) jobs: \($c)")
+    end
+  ' <<<"$1"
+}
+
+# _jobs_status_one WS ID: readable summary of one job.
+_jobs_status_one() {
+  local ws="$1" id="$2" has_review=false interrupted=false state
+  _jobs_has_review "${ws}" "${id}" && has_review=true
+  state="$(job_get "${ws}" "${id}" .state)"
+  if [[ "${state}" == "${S_TRANSCRIBING}" ]] && jobs_lock_free "$(job_lock_path "${ws}" "${id}")"; then
+    interrupted=true
+  fi
+  job_read "${ws}" "${id}" | jq -r --argjson rev "${has_review}" --argjson int "${interrupted}" '
+    def clean: tostring | gsub("[[:cntrl:]]"; "?");
+    def row($k; $v): if $v == null or $v == "" then empty else "\($k | . + (" " * (11 - length)))\($v | clean)" end;
+    row("Job:"; .job_id),
+    row("State:"; .state + (if $int then " (interrupted)" else "" end)),
+    row("Media:"; .input.name),
+    row("Input:"; .input.path),
+    row("Languages:"; if .settings then "\(.settings.source) -> \(.settings.target)" else null end),
+    row("Duration:"; if .media.duration_ms then "\(.media.duration_ms) ms" else null end),
+    row("Output:"; .output_name),
+    row("Stage:"; .stage),
+    row("Attempts:"; .attempts),
+    row("Reviewed:"; if $rev then "yes" else "no" end),
+    row("Created:"; .created_at),
+    row("Updated:"; .updated_at),
+    row("Error:"; .error),
+    row("Next:"; if $int then "dousub retry \(.job_id)" else .recovery end)
+  '
+}
+
+# dousub status [JOB_ID] [--state STATE]
+cmd_status() {
+  local want="" state=""
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        _jobs_usage_status
+        return 0
+        ;;
+      --state)
+        (($# >= 2)) || die "${E_USAGE}" "status: --state needs a value"
+        state="${2^^}"
+        job_state_valid "${state}" || die "${E_USAGE}" "status: unknown state $2 (one of: ${JOB_STATES})"
+        shift
+        ;;
+      -*) die "${E_USAGE}" "status: unknown option $1 (see dousub status --help)" ;;
+      *)
+        [[ -z "${want}" ]] || die "${E_USAGE}" "status: only one JOB_ID"
+        want="$1"
+        ;;
+    esac
+    shift
+  done
+  local ws id doc
+  ws="$(workspace_require)" || exit "$?"
+  if [[ -n "${want}" ]]; then
+    id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+    if [[ "${DOUSUB_JSON:-0}" == 1 ]]; then
+      job_read "${ws}" "${id}"
+    else
+      _jobs_status_one "${ws}" "${id}"
+    fi
+    return 0
+  fi
+  doc="$(jobs_status_json "${ws}" "${state}")" || exit "$?"
+  if [[ "${DOUSUB_JSON:-0}" == 1 ]]; then
+    printf '%s\n' "${doc}"
+  else
+    _jobs_status_table "${doc}"
+  fi
+}
