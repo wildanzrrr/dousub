@@ -75,3 +75,40 @@ subs_render_srt() {
     | join("\n")
   ' <<<"${cues}" 2>/dev/null || die "${E_INPUT}" "subs_render_srt: cues must be a JSON array of cues with valid times"
 }
+
+# subs_parse_srt FILE: print a compact JSON array [{index,start_ms,end_ms,text}].
+# Tolerates a UTF-8 BOM, CRLF line endings, extra blank lines, trailing
+# whitespace and '.' millisecond separators. Malformed input fails with E_INPUT.
+subs_parse_srt() {
+  local file="${1:-}" out msg
+  [[ -f "${file}" ]] || die "${E_NOT_FOUND}" "SRT file not found: ${file}"
+  out="$(jq -Rsc '
+    def ts_ms:
+      capture("^(?<h>[0-9]{2,}):(?<m>[0-5][0-9]):(?<s>[0-5][0-9])[,.](?<f>[0-9]{3})$")
+      | (.h | tonumber) * 3600000 + (.m | tonumber) * 60000 + (.s | tonumber) * 1000 + (.f | tonumber);
+    def block($n):
+      if length < 3 then error("block \($n): expected an index line, a timing line and text")
+      elif (.[0] | test("^[0-9]+$") | not) then error("block \($n): invalid index line \(.[0] | tojson)")
+      else
+        (.[1] | [capture("^(?<a>[0-9]{2,}:[0-9]{2}:[0-9]{2}[,.][0-9]{3})[ \t]+-->[ \t]+(?<b>[0-9]{2,}:[0-9]{2}:[0-9]{2}[,.][0-9]{3})([ \t].*)?$")]) as $t
+        | if ($t | length) == 0 then error("block \($n): invalid timing line \(.[1] | tojson)") else . end
+        | ($t[0].a | [ts_ms] | .[0]) as $start
+        | ($t[0].b | [ts_ms] | .[0]) as $end
+        | if $start == null or $end == null then error("block \($n): invalid timestamp in \(.[1] | tojson)") else . end
+        | {index: (.[0] | tonumber), start_ms: $start, end_ms: $end, text: (.[2:] | join("\n"))}
+      end;
+    try (
+      ltrimstr("﻿") | gsub("\r\n?"; "\n") | split("\n") | map(sub("[ \t]+$"; ""))
+      | reduce (.[], "") as $line ({blocks: [], cur: []};
+          if $line == "" then
+            (if (.cur | length) > 0 then .blocks += [.cur] | .cur = [] else . end)
+          else .cur += [$line] end)
+      | .blocks | to_entries | map(.key as $k | .value | block($k + 1))
+    ) catch {error: .}
+  ' <"${file}")" || die "${E_INPUT}" "cannot read SRT file: ${file}"
+  if [[ "${out}" == '{'* ]]; then
+    msg="$(jq -r '.error | tostring' <<<"${out}")"
+    die "${E_INPUT}" "malformed SRT ${file}: ${msg}"
+  fi
+  printf '%s\n' "${out}"
+}
