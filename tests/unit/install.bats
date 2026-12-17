@@ -285,7 +285,7 @@ engine_dir() {
   [ "$(readlink "${XDG_DATA_HOME}/dousub/bin/whisper-cli")" = "${dir}/whisper-cli" ]
   [ "$(install_whisper_version "${XDG_DATA_HOME}/dousub/bin/whisper-cli")" = 1.9.6 ]
   grep -q -- '-DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF' "${DOUSUB_STUB_LOG}"
-  grep -q -- '-DGGML_NATIVE=ON' "${DOUSUB_STUB_LOG}"
+  grep -q -- "-DWHISPER_BUILD_IS_DEV=OFF -DGGML_NATIVE=ON" "${DOUSUB_STUB_LOG}"
   grep -q -- '--build .* -j 2 --target whisper-cli' "${DOUSUB_STUB_LOG}"
   # The build directory is gone.
   [ -z "$(find "${TMPDIR}" -mindepth 1 -maxdepth 1)" ]

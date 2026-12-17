@@ -493,6 +493,9 @@ install_whisper_runs() {
 # DEST_DIR. The build directory is removed before the binary is verified, so
 # a binary that depends on build artefacts is rejected.
 #
+# WHISPER_BUILD_IS_DEV=OFF makes `whisper-cli --version` report the release
+# version (for example 1.9.6) instead of 1.9.6-dev.
+#
 # GGML_NATIVE=ON (default) compiles for the CPU of this machine (AVX2/AVX-512
 # on amd64, dotprod/i8mm on arm64), which is markedly faster for CPU-only
 # inference. The engine is always built on the host that runs it. Set
@@ -521,7 +524,7 @@ install_build_whisper() {
   cmake -S "${work}/src" -B "${work}/build" \
     -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
     -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_BUILD_EXAMPLES=ON \
-    -DGGML_NATIVE="${native}" >&2 || die "${E_DEPENDENCY}" "cmake configure failed for whisper.cpp ${tag}"
+    -DWHISPER_BUILD_IS_DEV=OFF -DGGML_NATIVE="${native}" >&2 || die "${E_DEPENDENCY}" "cmake configure failed for whisper.cpp ${tag}"
   cmake --build "${work}/build" --config Release -j "${INSTALL_OPT_JOBS}" --target whisper-cli >&2 ||
     die "${E_DEPENDENCY}" "whisper.cpp ${tag} build failed"
   local built="${work}/build/bin/whisper-cli"
@@ -804,13 +807,13 @@ install_app_doctor() {
 install_app_step() {
   local version stage
   version="$(<"${DOUSUB_ROOT}/VERSION")"
+  install_settings
   install_app_stage "${version}"
   stage="$(install_stage_dir "${version}")"
   install_app_doctor "${stage}"
   install_replace_dir "${stage}" "$(install_app_root)/${version}"
   install_symlink_atomic "app/${version}" "$(install_current_link)"
   install_launcher
-  install_settings
   log_info "dousub ${version} is installed"
 }
 
