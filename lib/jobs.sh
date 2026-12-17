@@ -337,6 +337,7 @@ _jobs_capture() {
   __out="$("$@" 2>"${__errf}")" || __rc=$?
   cat -- "${__errf}" >&2
   JOBS_ERR="$(sed -n 's/^error: //p' -- "${__errf}" | tail -n 1)"
+  JOBS_ERR="${JOBS_ERR%"${JOBS_ERR##*[![:space:]]}"}"
   rm -f -- "${__errf}"
   printf -v "${__var}" '%s' "${__out}"
   return "${__rc}"
@@ -1028,4 +1029,110 @@ cmd_status() {
   else
     _jobs_status_table "${doc}"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# dousub retry
+# ---------------------------------------------------------------------------
+
+_jobs_usage_retry() {
+  cat <<'EOF_USAGE'
+Usage: dousub retry JOB_ID [--force]
+
+Rerun a FAILED job, or resume an interrupted one (TRANSCRIBING with no
+process working on it). Stages whose output is still valid are reused, so
+only the failed stage onwards runs again. The input video must still exist
+and match the checksum recorded when the job was created.
+
+Options
+  --force      Discard the intermediate files (audio.wav, raw.json, raw.srt,
+               draft.json) and rerun every stage
+  -h, --help   Show this help
+
+Prints the job ID, or with --json {"job_id", "state", "action", "message"}.
+EOF_USAGE
+}
+
+# _jobs_reset_stages WS ID: remove intermediate output so every stage reruns.
+# Never touches reviewed.json or anything under Output/.
+_jobs_reset_stages() {
+  local dir
+  dir="$(job_dir "$1" "$2")"
+  rm -f -- "${dir}/audio.wav" "${dir}/raw.json" "${dir}/raw.srt" "${dir}/draft.json"
+  job_update "$1" "$2" '.media = null | .draft_sha256 = null | .stage = null'
+  _jobs_log "$1" "$2" "retry --force: intermediate output removed"
+}
+
+# _jobs_retry_input_check WS ID: verify the recorded input still exists and
+# matches its checksum; otherwise record FAILED and die E_INPUT.
+_jobs_retry_input_check() {
+  local ws="$1" id="$2" path want got="" err rec
+  path="$(job_get "${ws}" "${id}" .input.path)"
+  want="$(job_get "${ws}" "${id}" .input.sha256)"
+  if [[ ! -f "${path}" ]]; then
+    err="input video is missing: ${path}"
+    rec="restore the video at ${path}, then run: dousub retry ${id}"
+  else
+    got="$(sha256_file "${path}")" || exit "$?"
+    [[ "${got}" == "${want}" ]] && return 0
+    err="input video changed since the job was created (sha256 mismatch): ${path}"
+    rec="a changed video is a new job: run dousub process on it (or restore the original, then dousub retry ${id})"
+  fi
+  job_set_state "${ws}" "${id}" "${S_FAILED}" "retry refused" "${err}" "${rec}"
+  log_info "next: ${rec}"
+  die "${E_INPUT}" "job ${id}: ${err}"
+}
+
+# dousub retry JOB_ID [--force]
+cmd_retry() {
+  local want="" force=0
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        _jobs_usage_retry
+        return 0
+        ;;
+      --force) force=1 ;;
+      -*) die "${E_USAGE}" "retry: unknown option $1 (see dousub retry --help)" ;;
+      *)
+        [[ -z "${want}" ]] || die "${E_USAGE}" "retry: only one JOB_ID"
+        want="$1"
+        ;;
+    esac
+    shift
+  done
+  [[ -n "${want}" ]] || die "${E_USAGE}" "usage: dousub retry JOB_ID [--force]"
+  local ws id state lock res rc=0
+  ws="$(workspace_require)" || exit "$?"
+  id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+  state="$(job_get "${ws}" "${id}" .state)" || exit "$?"
+  lock="$(job_lock_path "${ws}" "${id}")"
+  case "${state}" in
+    "${S_FAILED}" | "${S_QUEUED}" | "${S_TRANSCRIBING}")
+      jobs_lock_free "${lock}" ||
+        die "${E_LOCKED}" "job ${id} is being processed by another dousub process; check again with dousub status"
+      ;;
+    "${S_PENDING_REVIEW}" | "${S_PREPARED}")
+      die "${E_STATE}" "job ${id} is ${state}: transcription already succeeded, so there is nothing to retry (next: dousub review prepare ${id})"
+      ;;
+    "${S_NEEDS_ATTENTION}")
+      die "${E_STATE}" "job ${id} is NEEDS_ATTENTION: the review needs fixing, not the transcription ($(job_get "${ws}" "${id}" .error))"
+      ;;
+    "${S_COMPLETED}")
+      die "${E_STATE}" "job ${id} is COMPLETED and published; it cannot be retried"
+      ;;
+    *) die "${E_STATE}" "job ${id} has an unknown state: ${state}" ;;
+  esac
+
+  # Retry with the languages the job was created with.
+  config_set_flag source "$(job_get "${ws}" "${id}" .settings.source)"
+  config_set_flag target "$(job_get "${ws}" "${id}" .settings.target)"
+  config_load
+  _jobs_retry_input_check "${ws}" "${id}"
+  if ((force)); then
+    with_lock "${lock}" _jobs_reset_stages "${ws}" "${id}" || exit "$?"
+  fi
+  res="$(jobs_process_one "${ws}" "$(job_get "${ws}" "${id}" .input.path)" 1 "${id}")" || rc=$?
+  _jobs_print_result "${res}"
+  return "${rc}"
 }
