@@ -1,0 +1,73 @@
+{
+  "systeminfo": "WHISPER : COREML = 0 | OPENVINO = 0 | MTL : EMBED_LIBRARY = 1 | CPU : NEON = 1 | ARM_FMA = 1 | MATMUL_INT8 = 1 | DOTPROD = 1 | ACCELERATE = 1 | OPENMP = 1 | REPACK = 1 | ",
+  "model": {
+    "type": "tiny",
+    "multilingual": true,
+    "vocab": 51865,
+    "audio": {
+      "ctx": 1500,
+      "state": 384,
+      "head": 6,
+      "layer": 4
+    },
+    "text": {
+      "ctx": 448,
+      "state": 384,
+      "head": 6,
+      "layer": 4
+    },
+    "mels": 80,
+    "ftype": 1
+  },
+  "params": {
+    "model": "models/ggml-tiny.bin",
+    "language": "zh",
+    "translate": false
+  },
+  "result": {
+    "language": "zh"
+  },
+  "transcription": [
+    {
+      "timestamps": {
+        "from": "00:00:00,000",
+        "to": "00:00:03,300"
+      },
+      "offsets": {
+        "from": 0,
+        "to": 3300
+      },
+      "text": "大师,还记得我们,你给我下毒了",
+      "tokens": [
+        {
+          "text": "[_BEG_]",
+          "timestamps": {
+            "from": "00:00:00,000",
+            "to": "00:00:00,000"
+          },
+          "offsets": {
+            "from": 0,
+            "to": 0
+          },
+          "id": 50364,
+          "p": 0.985394,
+          "t_dtw": -1
+        },
+        {
+          "text": "大",
+          "timestamps": {
+            "from": "00:00:00,010",
+            "to": "00:00:00,400"
+          },
+          "offsets": {
+            "from": 10,
+            "to": 400
+          },
+          "id": 3582,
+          "p": 0.802503,
+          "t_dtw": -1
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "job_id": "5ede2663e175694c",
+  "video_sha256": "cf5664a86426afa42799efd6c0e8b2e9df0ef34c9024dc89e132032872edf938",
+  "media_name": "chouju karma 抽奖.mp4",
+  "source": "zh",
+  "target": "id",
+  "duration_ms": 24660,
+  "engine": {
+    "name": "whisper.cpp",
+    "version": "1.8.2",
+    "model": "ggml-large-v3-turbo.bin",
+    "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69"
+  },
+  "flags": {
+    "empty_result": false
+  },
+  "cues": [
+    {
+      "start_ms": 5080,
+      "end_ms": 7050,
+      "source_text": "大师，还记得我吗？",
+      "target_text": ""
+    },
+    {
+      "start_ms": 7300,
+      "end_ms": 9800,
+      "source_text": "你给我下毒了！",
+      "target_text": ""
+    },
+    {
+      "start_ms": 21000,
+      "end_ms": 23900,
+      "source_text": "这就是报应。",
+      "target_text": ""
+    }
+  ]
+}

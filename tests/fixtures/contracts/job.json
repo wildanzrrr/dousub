@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "job_id": "5ede2663e175694c",
+  "state": "PENDING_REVIEW",
+  "created_at": "2026-12-17T00:00:00Z",
+  "updated_at": "2026-12-17T00:00:00Z",
+  "input": {
+    "path": "/srv/ws/Input/chouju karma 抽奖.mp4",
+    "name": "chouju karma 抽奖.mp4",
+    "stem": "chouju karma 抽奖",
+    "sha256": "cf5664a86426afa42799efd6c0e8b2e9df0ef34c9024dc89e132032872edf938",
+    "size_bytes": 1048576
+  },
+  "media": {
+    "duration_ms": 24660,
+    "audio_stream_index": 1,
+    "audio_start_ms": 0,
+    "video_start_ms": 0,
+    "offset_ms": 0
+  },
+  "settings": {
+    "source": "zh",
+    "target": "id",
+    "model": "/home/u/.local/share/dousub/models/ggml-large-v3-turbo.bin",
+    "model_sha256": "1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69",
+    "engine_version": "1.8.2"
+  },
+  "draft_sha256": "a51ca50db8411a4ad5c3152245040f61374888fe9c2412fdbf91ae4a651c56c0",
+  "output_name": "chouju karma 抽奖",
+  "attempts": 1,
+  "stage": "transcribe",
+  "error": null,
+  "recovery": null,
+  "history": [
+    {
+      "at": "2026-12-17T00:00:00Z",
+      "state": "QUEUED",
+      "note": "created"
+    },
+    {
+      "at": "2026-12-17T00:00:00Z",
+      "state": "PENDING_REVIEW",
+      "note": "draft ready"
+    }
+  ]
+}

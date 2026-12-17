@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "job_id": "5ede2663e175694c",
+  "video_sha256": "cf5664a86426afa42799efd6c0e8b2e9df0ef34c9024dc89e132032872edf938",
+  "draft_sha256": "a51ca50db8411a4ad5c3152245040f61374888fe9c2412fdbf91ae4a651c56c0",
+  "source": "zh",
+  "target": "id",
+  "duration_ms": 24660,
+  "review": {
+    "audio_checked": true,
+    "frames_checked": true,
+    "timing_checked": true,
+    "reviewer": "fixture",
+    "unresolved": []
+  },
+  "cues": [
+    {
+      "start_ms": 5080,
+      "end_ms": 7050,
+      "source_text": "大师，还记得我吗？",
+      "target_text": "Suhu, masih inget gue?"
+    },
+    {
+      "start_ms": 7300,
+      "end_ms": 9800,
+      "source_text": "你给我下毒了！",
+      "target_text": "Lo ngeracunin gue!"
+    },
+    {
+      "start_ms": 21000,
+      "end_ms": 23900,
+      "source_text": "这就是报应。",
+      "target_text": "Ini namanya karma."
+    }
+  ]
+}
