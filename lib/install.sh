@@ -763,6 +763,23 @@ install_path_hint() {
   printf '%s is not on your PATH. Add this line to ~/.profile or ~/.bashrc:\n  %s\n' "${bin_dir}" "${line}"
 }
 
+# install_hermes_skill: copy hermes/skills/dousub/ into the Hermes skills
+# tree (category "media"), replacing an older copy atomically.
+install_hermes_skill() {
+  local src="${DOUSUB_ROOT}/hermes/skills/dousub" dest stage
+  if [[ ! -d "${src}" ]]; then
+    log_warn "this release has no Hermes skill (${src}); skipping --hermes-skill"
+    return 0
+  fi
+  dest="$(install_hermes_skill_dir)"
+  stage="${dest}.new.$$"
+  mkdir -p -- "$(dirname -- "${dest}")"
+  rm -rf -- "${stage}"
+  cp -R -- "${src}" "${stage}" || die "${E_GENERAL}" "could not copy the Hermes skill to ${stage}"
+  install_replace_dir "${stage}" "${dest}"
+  printf 'Hermes skill installed: %s\n' "${dest}"
+}
+
 # install_app_step: stage, verify and promote the app, then switch
 # `current` and the launcher. Until the switch the previous version stays
 # in use, so a failed update leaves it working.
@@ -798,6 +815,9 @@ install_user_steps() {
   install_engine_step
   install_model_step
   install_app_step
+  if ((INSTALL_OPT_HERMES)); then
+    install_hermes_skill
+  fi
   printf 'dousub %s installed for %s\n' "$(<"${DOUSUB_ROOT}/VERSION")" "$(id -un 2>/dev/null || echo "this user")"
   printf '  launcher: %s/dousub\n  data: %s\n  settings: %s\n' \
     "$(install_bin_dir)" "$(config_data_dir)" "$(config_user_settings_file)"
