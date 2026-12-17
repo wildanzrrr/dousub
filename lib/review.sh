@@ -162,3 +162,113 @@ Then publish with: dousub finalize JOB_ID | --ready
 Reviewer guide: Review/REVIEW.md
 EOF
 }
+
+# ---------------------------------------------------------------------------
+# dousub review next
+# ---------------------------------------------------------------------------
+
+# review_queue WS: print the IDs awaiting review, oldest first: PENDING_REVIEW
+# jobs, and PREPARED jobs that have no accepted reviewed.json yet.
+review_queue() {
+  local ws="$1" id state
+  while IFS= read -r id; do
+    [[ -n "${id}" ]] || continue
+    state="$(job_get "${ws}" "${id}" .state)" || continue
+    if [[ "${state}" == "${S_PENDING_REVIEW}" ]] ||
+      [[ "${state}" == "${S_PREPARED}" && ! -f "$(review_accepted_path "${ws}" "${id}")" ]]; then
+      printf '%s\n' "${id}"
+    fi
+  done < <(job_list "${ws}" "${S_PENDING_REVIEW}" "${S_PREPARED}")
+}
+
+# review_next_json WS ID REMAINING: the hand-off for one job (see cmd_review_next).
+review_next_json() {
+  local ws="$1" id="$2" remaining="$3" rdir evidence=""
+  rdir="$(review_dir "${ws}" "${id}")"
+  if [[ -f "$(review_evidence_dir "${ws}" "${id}")/index.json" ]]; then
+    evidence="$(review_evidence_dir "${ws}" "${id}")"
+  fi
+  jq -e \
+    --slurpfile request "${rdir}/request.json" \
+    --arg draft_path "${rdir}/draft.json" \
+    --arg request_path "${rdir}/request.json" \
+    --arg evidence "${evidence}" \
+    --arg instructions "$(review_instructions_path "${ws}")" \
+    --arg output "${rdir}/reviewed.json" \
+    --argjson remaining "${remaining}" '
+    {
+      job_id: .job_id,
+      state: .state,
+      media_name: .input.name,
+      video_path: .input.path,
+      draft_path: $draft_path,
+      request_path: $request_path,
+      request: $request[0],
+      evidence_dir: (if $evidence == "" then null else $evidence end),
+      instructions_path: $instructions,
+      review_output_path: $output,
+      submit_command: "dousub review submit \(.job_id)",
+      remaining: $remaining
+    }' "$(job_file "${ws}" "${id}")" || die "${E_STATE}" "job ${id}: corrupt job record"
+}
+
+# dousub review next [--json]: show the oldest job awaiting review. An agent
+# reviews it in place: it reads the original video at video_path (no copy is
+# made), writes review_output_path and runs submit_command.
+cmd_review_next() {
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        cat <<'EOF'
+Usage: dousub review next [--json]
+
+Show the oldest job awaiting review (PENDING_REVIEW, or PREPARED without an
+accepted review) and make sure Review/<job_id>/ holds its request.json and a
+copy of draft.json. The original video is reviewed in place; it is not copied.
+
+JSON fields: job_id, state, media_name, video_path, draft_path, request_path,
+request, evidence_dir (null until `dousub review evidence`), instructions_path,
+review_output_path, submit_command, remaining (jobs awaiting review, including
+this one). With nothing to review: {"job_id": null, "remaining": 0}.
+EOF
+        return 0
+        ;;
+      --json) DOUSUB_JSON=1 ;;
+      *) die "${E_USAGE}" "review next: unexpected argument '$1'" ;;
+    esac
+    shift
+  done
+  local ws id
+  ws="$(workspace_require)" || exit "$?"
+  local -a queue=()
+  mapfile -t queue < <(review_queue "${ws}")
+  if ((${#queue[@]} == 0)); then
+    if _review_json_mode; then
+      jq -n '{job_id: null, remaining: 0}'
+    else
+      printf 'nothing to review\n'
+    fi
+    return 0
+  fi
+  id="${queue[0]}"
+  _review_require_draft "${ws}" "${id}"
+  _review_ensure_instructions "${ws}"
+  _review_write_request_files "${ws}" "${id}"
+  local out
+  out="$(review_next_json "${ws}" "${id}" "${#queue[@]}")" || exit "$?"
+  if _review_json_mode; then
+    printf '%s\n' "${out}"
+    return 0
+  fi
+  jq -r '
+    "Next job:     \(.job_id) (\(.state)) \(.media_name)",
+    "Video:        \(.video_path)",
+    "Draft:        \(.draft_path)",
+    "Request:      \(.request_path)",
+    "Evidence:     \(.evidence_dir // "not extracted (run: dousub review evidence \(.job_id))")",
+    "Instructions: \(.instructions_path)",
+    "Write review: \(.review_output_path)",
+    "Then run:     \(.submit_command)",
+    "Remaining:    \(.remaining)"
+  ' <<<"${out}"
+}
