@@ -348,3 +348,122 @@ engine_dir() {
   run install_engine_step
   [ "$status" -eq "${E_DEPENDENCY}" ]
 }
+
+# --- model -----------------------------------------------------------------
+
+models_dir() {
+  printf '%s/dousub/models\n' "${XDG_DATA_HOME}"
+}
+
+@test "the model is downloaded, verified, renamed and marked" {
+  require_curl
+  fake_release
+  install_parse_args --yes
+  run install_model_step
+  [ "$status" -eq 0 ]
+  local m
+  m="$(models_dir)/ggml-large-v3-turbo.bin"
+  cmp "${m}" "${FAKE_MODEL}"
+  [ "$(cat "$(models_dir)/.ggml-large-v3-turbo.bin.sha256-verified")" = "${FAKE_MODEL_SHA}" ]
+  [ ! -e "${m}.part" ]
+}
+
+@test "an interrupted download resumes from the .part file" {
+  require_curl
+  fake_release
+  install_parse_args --yes
+  mkdir -p "$(models_dir)"
+  head -c 30000 "${FAKE_MODEL}" >"$(models_dir)/ggml-large-v3-turbo.bin.part"
+  run install_model_step
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"resuming the model download at 30000"* ]]
+  cmp "$(models_dir)/ggml-large-v3-turbo.bin" "${FAKE_MODEL}"
+}
+
+@test "a bad checksum deletes the .part and keeps the previous model" {
+  require_curl
+  fake_release
+  set_manifest ".model.sha256 = \"$(printf 'a%.0s' {1..64})\""
+  install_parse_args --yes
+  mkdir -p "$(models_dir)"
+  printf 'previous model\n' >"$(models_dir)/ggml-large-v3-turbo.bin"
+  run install_model_step
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == *"failed verification"* ]]
+  [ ! -e "$(models_dir)/ggml-large-v3-turbo.bin.part" ]
+  [ "$(cat "$(models_dir)/ggml-large-v3-turbo.bin")" = "previous model" ]
+  [ ! -e "$(models_dir)/.ggml-large-v3-turbo.bin.sha256-verified" ]
+}
+
+@test "a failed download keeps the .part for resuming" {
+  require_curl
+  fake_release
+  set_manifest ".model.url = \"file://${BATS_TEST_TMPDIR}/missing.bin\""
+  install_parse_args --yes
+  run install_model_step
+  [ "$status" -eq "${E_DEPENDENCY}" ]
+  [[ "$output" == *"rerun the installer to resume"* ]]
+  [ ! -e "$(models_dir)/ggml-large-v3-turbo.bin" ]
+}
+
+@test "a verified model is reused through its marker without downloading" {
+  require_curl
+  fake_release
+  install_parse_args --yes
+  install_model_step 2>/dev/null
+  set_manifest ".model.url = \"file://${BATS_TEST_TMPDIR}/missing.bin\""
+  run install_model_step
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"reusing the verified model"* ]]
+}
+
+@test "a model newer than its marker is re-hashed, not downloaded" {
+  require_curl
+  fake_release
+  install_parse_args --yes
+  install_model_step 2>/dev/null
+  local m="$(models_dir)/ggml-large-v3-turbo.bin"
+  touch -d '+1 hour' "${m}"
+  run install_model_is_verified "${m}" 65536 "${FAKE_MODEL_SHA}"
+  [ "$status" -ne 0 ]
+  set_manifest ".model.url = \"file://${BATS_TEST_TMPDIR}/missing.bin\""
+  run install_model_step
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"verifying the existing model"* ]]
+  [ "$(cat "$(models_dir)/.ggml-large-v3-turbo.bin.sha256-verified")" = "${FAKE_MODEL_SHA}" ]
+}
+
+@test "--model-file imports a good file without downloading" {
+  fake_release
+  set_manifest ".model.url = \"file://${BATS_TEST_TMPDIR}/missing.bin\""
+  install_parse_args --yes --model-file "${FAKE_MODEL}"
+  run install_model_step
+  [ "$status" -eq 0 ]
+  cmp "$(models_dir)/ggml-large-v3-turbo.bin" "${FAKE_MODEL}"
+  [ "$(cat "$(models_dir)/.ggml-large-v3-turbo.bin.sha256-verified")" = "${FAKE_MODEL_SHA}" ]
+  [ -z "$(find "$(models_dir)" -name '*.import.*')" ]
+}
+
+@test "--model-file rejects a wrong file and changes nothing" {
+  fake_release
+  local bad="${BATS_TEST_TMPDIR}/bad model.bin"
+  head -c 65536 /dev/zero >"${bad}"
+  install_parse_args --yes --model-file "${bad}"
+  run install_model_step
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [ ! -e "$(models_dir)/ggml-large-v3-turbo.bin" ]
+  printf 'short' >"${bad}"
+  run install_model_step
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == *"size mismatch"* ]]
+  install_parse_args --yes --model-file "${BATS_TEST_TMPDIR}/nope.bin"
+  run install_model_step
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+}
+
+@test "--skip-model installs no model" {
+  install_parse_args --yes --skip-model
+  run install_model_step
+  [ "$status" -eq 0 ]
+  [ -z "$(find "$(models_dir)" -name 'ggml-large*')" ]
+}
