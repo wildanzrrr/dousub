@@ -529,3 +529,39 @@ assert_jpeg() {
   [ "$(jq -r .file <<<"$output")" = "$(job_dir "${WS}" "${id}")/reviewed.json" ]
   [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
 }
+
+# ---------------------------------------------------------------------------
+# Reviewer guide and Hermes skill
+# ---------------------------------------------------------------------------
+
+# first_json_block FILE: the first ```json fenced block in a Markdown file.
+first_json_block() {
+  awk '/^```json$/ { on = 1; next } on && /^```$/ { exit } on { print }' "$1"
+}
+
+@test "REVIEW.md and the skill reference show a complete, well-formed review" {
+  local doc
+  for doc in "${DOUSUB_ROOT}/assets/REVIEW.md" "${DOUSUB_ROOT}/hermes/skills/dousub/references/review-format.md"; do
+    first_json_block "${doc}" | jq -e --slurpfile f "$(fixture contracts/review-valid.json)" '
+      (keys | sort) == ($f[0] | keys | sort)
+      and (.review | has("audio_checked") and has("frames_checked") and has("timing_checked") and has("unresolved"))
+      and (.cues[0] | keys | sort) == ["end_ms", "source_text", "start_ms", "target_text"]
+      and (.video_sha256 | test("^[a-f0-9]{64}$")) and (.draft_sha256 | test("^[a-f0-9]{64}$"))'
+  done
+}
+
+@test "the Hermes skill has the required frontmatter and sections" {
+  local skill="${DOUSUB_ROOT}/hermes/skills/dousub/SKILL.md" desc
+  [ "$(sed -n 1p "${skill}")" = "---" ]
+  grep -qx 'name: dousub' "${skill}"
+  grep -qx 'version: 0.1.0' "${skill}"
+  grep -qx 'license: MIT' "${skill}"
+  grep -qx 'platforms: \[linux\]' "${skill}"
+  grep -qx '    category: media' "${skill}"
+  desc="$(sed -n 's/^description: //p' "${skill}")"
+  [ -n "${desc}" ] && [ "${#desc}" -le 60 ] && [[ "${desc}" == *. ]]
+  [[ "${desc,,}" != *dousub* ]]
+  [ "$(grep -E '^#{1,2} ' "${skill}" | tr '\n' '|')" = \
+    "# Dousub Skill|## When to Use|## Prerequisites|## How to Run|## Quick Reference|## Procedure|## Pitfalls|## Verification|" ]
+  [ -f "${DOUSUB_ROOT}/hermes/skills/dousub/references/review-format.md" ]
+}
