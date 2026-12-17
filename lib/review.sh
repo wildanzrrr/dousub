@@ -802,3 +802,52 @@ EOF
   fi
   return "${rc}"
 }
+
+# ---------------------------------------------------------------------------
+# dousub validate
+# ---------------------------------------------------------------------------
+
+# dousub validate JOB_ID: validate the job's review without changing anything.
+cmd_validate() {
+  local want=""
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        cat <<'EOF'
+Usage: dousub validate JOB_ID [--json]
+
+Validate the job's accepted review (.dousub/jobs/<job_id>/reviewed.json) or,
+when none was submitted yet, Review/<job_id>/reviewed.json. Nothing is
+changed. Prints {ok, errors, warnings, job_id, state, file} with --json.
+Exit status: 0 valid, 5 invalid, 7 no review found.
+EOF
+        return 0
+        ;;
+      --json) DOUSUB_JSON=1 ;;
+      -*) die "${E_USAGE}" "validate: unknown option $1" ;;
+      *)
+        [[ -z "${want}" ]] || die "${E_USAGE}" "validate: only one JOB_ID is accepted"
+        want="$1"
+        ;;
+    esac
+    shift
+  done
+  [[ -n "${want}" ]] || die "${E_USAGE}" "usage: dousub validate JOB_ID"
+  local ws id file result rc=0
+  ws="$(workspace_require)" || exit "$?"
+  config_load
+  id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+  file="$(review_accepted_path "${ws}" "${id}")"
+  [[ -f "${file}" ]] || file="$(review_pending_path "${ws}" "${id}")"
+  [[ -f "${file}" ]] || die "${E_NOT_FOUND}" "job ${id} has no review (expected ${file})"
+  result="$(subs_validate_review "${file}" "$(job_file "${ws}" "${id}")" "$(review_draft_path "${ws}" "${id}")")" || rc=$?
+  ((rc == 0 || rc == E_VALIDATION)) || return "${rc}"
+  result="$(jq -c --arg id "${id}" --arg state "$(job_get "${ws}" "${id}" .state)" --arg file "${file}" \
+    '{job_id: $id, state: $state, file: $file} + .' <<<"${result}")"
+  if _review_json_mode; then
+    jq . <<<"${result}"
+  else
+    _review_print_result "${result}"
+  fi
+  return "${rc}"
+}
