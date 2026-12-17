@@ -301,3 +301,363 @@ jobs_discover() {
     fi
   done | LC_ALL=C sort -z
 }
+
+# ---------------------------------------------------------------------------
+# Per-video pipeline
+# ---------------------------------------------------------------------------
+
+# Stages in order. Each is skipped when its output is already valid, and once
+# a stage runs every later stage runs too, so a resume redoes only what is
+# missing and never mixes stale output with new output.
+readonly JOBS_STAGES="probe extract transcribe normalize"
+
+# Last "error:" message captured by _jobs_capture.
+JOBS_ERR=""
+
+# jobs_lock_free LOCKFILE: succeed when no process holds the lock.
+jobs_lock_free() {
+  local lock="$1" fd
+  [[ -e "${lock}" ]] || return 0
+  exec {fd}<"${lock}" || return 0
+  if flock -n "${fd}"; then
+    exec {fd}>&-
+    return 0
+  fi
+  exec {fd}>&-
+  return 1
+}
+
+# _jobs_capture VAR CMD...: run CMD in a subshell (so `die` only ends CMD),
+# store its stdout in VAR, replay its stderr and keep the last "error:" line
+# in JOBS_ERR. Returns CMD's status.
+_jobs_capture() {
+  local __var="$1" __errf __out="" __rc=0
+  shift
+  __errf="$(mktemp)" || return "${E_GENERAL}"
+  __out="$("$@" 2>"${__errf}")" || __rc=$?
+  cat -- "${__errf}" >&2
+  JOBS_ERR="$(sed -n 's/^error: //p' -- "${__errf}" | tail -n 1)"
+  rm -f -- "${__errf}"
+  printf -v "${__var}" '%s' "${__out}"
+  return "${__rc}"
+}
+
+# _jobs_result JOB_ID STATE ACTION MESSAGE MEDIA_NAME: print one compact
+# result line. Empty JOB_ID, STATE or MEDIA_NAME become null.
+_jobs_result() {
+  jq -cn --arg id "$1" --arg state "$2" --arg action "$3" --arg msg "$4" --arg name "$5" '
+    def nul: if . == "" then null else . end;
+    {job_id: ($id | nul), state: ($state | nul), action: $action, message: $msg,
+     media_name: ($name | nul)}'
+}
+
+# _jobs_log WS ID MESSAGE: append a timestamped line to processing.log.
+_jobs_log() {
+  printf '%s %s\n' "$(now_iso)" "$3" >>"$(job_dir "$1" "$2")/processing.log" 2>/dev/null || true
+}
+
+# _jobs_output_name WS STEM ID: STEM, or STEM-<first 6 of ID> when another
+# job already uses STEM or Output/STEM exists. Call under the naming lock.
+_jobs_output_name() {
+  local ws="$1" stem="$2" id="$3" taken=""
+  local -a files=()
+  mapfile -d '' files < <(find "$(ws_jobs_dir "${ws}")" -mindepth 2 -maxdepth 2 -name job.json -type f -print0 2>/dev/null)
+  if ((${#files[@]})); then
+    taken="$(jq -r --arg id "${id}" 'select(.job_id != $id) | .output_name // empty' "${files[@]}" 2>/dev/null)" || true
+  fi
+  if grep -Fxq -- "${stem}" <<<"${taken}" || [[ -e "$(ws_output_dir "${ws}")/${stem}" ]]; then
+    printf '%s-%s\n' "${stem}" "${id:0:6}"
+  else
+    printf '%s\n' "${stem}"
+  fi
+}
+
+# _jobs_create_record WS ID PATH VIDEO_SHA MODEL_SHA ENGINE_VERSION: write a
+# new QUEUED job.json with input, settings and a unique output_name.
+_jobs_create_record() {
+  local ws="$1" id="$2" path="$3" vsha="$4" msha="$5" engine="$6" name stem size out json
+  name="${path##*/}"
+  stem="$(safe_stem "${name}")"
+  size="$(stat -L -c %s -- "${path}")" || die "${E_INPUT}" "cannot stat ${path}"
+  out="$(_jobs_output_name "${ws}" "${stem}" "${id}")"
+  json="$(jq -cn --arg path "${path}" --arg name "${name}" --arg stem "${stem}" --arg sha "${vsha}" \
+    --argjson size "${size}" --arg src "$(cfg source)" --arg tgt "$(cfg target)" \
+    --arg model "$(cfg model)" --arg msha "${msha}" --arg engine "${engine}" --arg out "${out}" '{
+      state: "QUEUED",
+      input: {path: $path, name: $name, stem: $stem, sha256: $sha, size_bytes: $size},
+      media: null,
+      settings: {source: $src, target: $tgt, model: $model, model_sha256: $msha, engine_version: $engine},
+      draft_sha256: null,
+      output_name: $out,
+      stage: null
+    }')" || die "${E_GENERAL}" "failed to build job record"
+  job_create "${ws}" "${id}" "${json}"
+}
+
+# _jobs_stage_done WS ID STAGE: succeed when STAGE's output is present and valid.
+_jobs_stage_done() {
+  local ws="$1" id="$2" dir f want
+  dir="$(job_dir "${ws}" "${id}")"
+  f="${dir}/job.json"
+  case "$3" in
+    probe) jq -e '.media.duration_ms | type == "number" and . > 0' "${f}" >/dev/null 2>&1 ;;
+    extract) [[ -s "${dir}/audio.wav" ]] || _jobs_stage_done "${ws}" "${id}" transcribe ;;
+    transcribe)
+      [[ -f "${dir}/raw.srt" ]] &&
+        jq -e '.transcription | type == "array"' "${dir}/raw.json" >/dev/null 2>&1
+      ;;
+    normalize)
+      [[ -f "${dir}/draft.json" ]] || return 1
+      want="$(jq -r '.draft_sha256 // ""' "${f}" 2>/dev/null)" || return 1
+      [[ -n "${want}" && "$(sha256_file "${dir}/draft.json")" == "${want}" ]]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+# Stage runners. Each runs in its own subshell through _jobs_capture, so a
+# `die` ends only the stage; failures are explicit because errexit is off there.
+
+_jobs_stage_probe() {
+  local ws="$1" id="$2" path probe
+  path="$(job_get "${ws}" "${id}" .input.path)" || exit "$?"
+  probe="$(media_probe "${path}")" || exit "$?"
+  media_require_audio "${probe}" "${path##*/}"
+  job_update "${ws}" "${id}" '.media = ($p | {duration_ms, audio_stream_index, audio_ordinal,
+    audio_start_ms, video_start_ms, format_start_ms, offset_ms})' --argjson p "${probe}"
+}
+
+_jobs_stage_extract() {
+  local ws="$1" id="$2" path ordinal
+  path="$(job_get "${ws}" "${id}" .input.path)" || exit "$?"
+  ordinal="$(job_get "${ws}" "${id}" '.media.audio_ordinal // 0')" || exit "$?"
+  media_extract_audio "${path}" "$(job_dir "${ws}" "${id}")/audio.wav" "${ordinal}"
+}
+
+_jobs_stage_transcribe() {
+  local ws="$1" id="$2" dir src threads prompt model
+  dir="$(job_dir "${ws}" "${id}")"
+  src="$(job_get "${ws}" "${id}" .settings.source)" || exit "$?"
+  model="$(cfg model)" || exit "$?"
+  threads="$(cfg threads)" || exit "$?"
+  prompt="$(transcribe_prompt_for "${src}")" || exit "$?"
+  transcribe_run "${dir}/audio.wav" "${dir}/raw" "${src}" "${model}" "${threads:-0}" "${prompt}"
+}
+
+_jobs_stage_normalize() {
+  local ws="$1" id="$2" dir offset duration cues draft sha
+  dir="$(job_dir "${ws}" "${id}")"
+  offset="$(job_get "${ws}" "${id}" '.media.offset_ms // 0')" || exit "$?"
+  duration="$(job_get "${ws}" "${id}" .media.duration_ms)" || exit "$?"
+  cues="$(transcribe_normalize "${dir}/raw.json" "${offset}" "${duration}")" || exit "$?"
+  # Build the whole draft first: piping straight into atomic_write would
+  # publish an empty draft.json if building failed.
+  draft="$(transcribe_build_draft "${dir}/job.json" "${cues}")" || exit "$?"
+  printf '%s\n' "${draft}" | atomic_write "${dir}/draft.json" || exit "$?"
+  sha="$(sha256_file "${dir}/draft.json")" || exit "$?"
+  job_update "${ws}" "${id}" '.draft_sha256 = $d' --arg d "${sha}"
+}
+
+# _jobs_stage_failed WS ID STAGE RC MESSAGE: clean up partial output, record
+# FAILED with an error and a recovery hint, print the result line and return
+# the exit code (E_INPUT for bad input, E_DEPENDENCY, else E_GENERAL).
+_jobs_stage_failed() {
+  local ws="$1" id="$2" stage="$3" rc="$4" msg="$5" dir rec code path
+  dir="$(job_dir "${ws}" "${id}")"
+  [[ -n "${msg}" ]] || msg="${stage} failed (exit ${rc})"
+  if [[ "${stage}" == transcribe ]]; then
+    rm -f -- "${dir}/raw.json" "${dir}/raw.srt"
+  fi
+  path="$(job_get "${ws}" "${id}" .input.path 2>/dev/null)" || path=""
+  case "${rc}" in
+    "${E_INPUT}")
+      code="${E_INPUT}"
+      if [[ "${msg}" == "no audio stream"* ]]; then
+        rec="the video has no audio track, so there is nothing to transcribe; use a version with sound (it becomes a new job)"
+      else
+        rec="the video cannot be decoded; re-export or re-download it and run dousub process again (it becomes a new job)"
+      fi
+      ;;
+    "${E_NOT_FOUND}")
+      code="${E_INPUT}"
+      rec="restore ${path:-the input video}, then run: dousub retry ${id}"
+      ;;
+    "${E_DEPENDENCY}")
+      code="${E_DEPENDENCY}"
+      rec="run dousub doctor, fix the dependency, then run: dousub retry ${id}"
+      ;;
+    *)
+      code="${E_GENERAL}"
+      rec="dousub retry ${id}"
+      ;;
+  esac
+  _jobs_log "${ws}" "${id}" "FAILED at ${stage}: ${msg}"
+  job_set_state "${ws}" "${id}" FAILED "${stage} failed" "${msg}" "${rec}" || return "$?"
+  log_info "next: ${rec}"
+  _jobs_result "${id}" FAILED failed "${msg}" "$(job_get "${ws}" "${id}" .input.name)"
+  return "${code}"
+}
+
+# _jobs_on_signal WS ID: INT/TERM handler while the work lock is held. The
+# state stays TRANSCRIBING; exiting closes the lock so the next run resumes.
+_jobs_on_signal() {
+  _jobs_log "$1" "$2" "interrupted; state left TRANSCRIBING for resume"
+  log_warn "interrupted: job $2 will resume on the next 'dousub batch', 'dousub process' or 'dousub retry $2'"
+  exit 130
+}
+
+# _jobs_run_locked WS ID PATH VIDEO_SHA MODEL_SHA ENGINE RETRY_FAILED: the
+# pipeline body, run while holding the job work lock. Prints one result line.
+_jobs_run_locked() {
+  local ws="$1" id="$2" path="$3" vsha="$4" msha="$5" engine="$6" retry="$7"
+  local dir state name action=resumed stage force=0 out rc cues keep
+  dir="$(job_dir "${ws}" "${id}")"
+  # shellcheck disable=SC2064  # expand WS and ID now: the trap may fire outside this scope
+  trap "_jobs_on_signal $(printf '%q' "${ws}") $(printf '%q' "${id}")" INT TERM
+
+  if ! job_exists "${ws}" "${id}"; then
+    _jobs_wait_lock "$(ws_jobs_dir "${ws}")/.naming.lock" \
+      _jobs_create_record "${ws}" "${id}" "${path}" "${vsha}" "${msha}" "${engine}" || return "$?"
+    action=processed
+  fi
+  state="$(job_get "${ws}" "${id}" .state)" || return "$?"
+  name="$(job_get "${ws}" "${id}" .input.name)" || return "$?"
+  case "${state}" in
+    "${S_QUEUED}" | "${S_TRANSCRIBING}") ;;
+    "${S_FAILED}")
+      if [[ "${retry}" != 1 ]]; then
+        _jobs_result "${id}" "${state}" skipped "previously failed: $(job_get "${ws}" "${id}" .error); run: dousub retry ${id}" "${name}"
+        return 0
+      fi
+      job_set_state "${ws}" "${id}" "${S_QUEUED}" "retry requested" || return "$?"
+      state="${S_QUEUED}"
+      ;;
+    *)
+      _jobs_result "${id}" "${state}" skipped "already processed (${state})" "${name}"
+      return 0
+      ;;
+  esac
+
+  export DOUSUB_TOOL_LOG="${dir}/processing.log"
+  if [[ "${state}" == "${S_QUEUED}" ]]; then
+    job_set_state "${ws}" "${id}" "${S_TRANSCRIBING}" "processing started" || return "$?"
+  else
+    log_info "job ${id}: resuming an interrupted run"
+  fi
+  job_update "${ws}" "${id}" '.attempts = ((.attempts // 0) + 1)' || return "$?"
+  _jobs_log "${ws}" "${id}" "attempt $(job_get "${ws}" "${id}" .attempts): ${path}"
+
+  for stage in ${JOBS_STAGES}; do
+    if ((!force)) && _jobs_stage_done "${ws}" "${id}" "${stage}"; then
+      _jobs_log "${ws}" "${id}" "stage ${stage}: reusing existing output"
+      continue
+    fi
+    force=1
+    log_info "job ${id}: ${stage} ${name}"
+    _jobs_log "${ws}" "${id}" "stage ${stage}: running"
+    job_update "${ws}" "${id}" '.stage = $s' --arg s "${stage}" || return "$?"
+    rc=0
+    _jobs_capture out "_jobs_stage_${stage}" "${ws}" "${id}" || rc=$?
+    if ((rc)); then
+      _jobs_stage_failed "${ws}" "${id}" "${stage}" "${rc}" "${JOBS_ERR}"
+      return "$?"
+    fi
+  done
+
+  keep="$(cfg keep_wav)"
+  if [[ "${keep}" != true ]]; then
+    rm -f -- "${dir}/audio.wav"
+  fi
+  cues="$(jq '.cues | length' "${dir}/draft.json")" || return "${E_GENERAL}"
+  if ((cues == 0)); then
+    log_warn "job ${id}: no speech was recognised in ${name}; the reviewer must confirm the clip has no dialogue"
+    _jobs_log "${ws}" "${id}" "empty transcription (flags.empty_result)"
+  fi
+  job_set_state "${ws}" "${id}" "${S_PENDING_REVIEW}" "draft ready (${cues} cues)" || return "$?"
+  _jobs_log "${ws}" "${id}" "draft ready: ${cues} cues"
+  _jobs_result "${id}" "${S_PENDING_REVIEW}" "${action}" "draft ready: ${cues} cues" "${name}"
+}
+
+# _jobs_process_inner WS VIDEO RETRY_FAILED EXPECT_ID: see jobs_process_one.
+_jobs_process_inner() {
+  local ws="$1" video="$2" retry="$3" expect="$4"
+  local abs name vsha="" msha="" engine="" id state lock out="" rc=0
+  name="${video##*/}"
+  if [[ ! -e "${video}" ]]; then
+    log_error "video not found: ${video}"
+    _jobs_result "" "" failed "video not found: ${video}" "${name}"
+    return "${E_NOT_FOUND}"
+  fi
+  if [[ ! -f "${video}" ]] || ! media_is_supported "${name}"; then
+    log_error "not a supported video file (${MEDIA_EXTENSIONS}): ${video}"
+    _jobs_result "" "" failed "not a supported video file (${MEDIA_EXTENSIONS}): ${name}" "${name}"
+    return "${E_INPUT}"
+  fi
+  abs="$(readlink -f -- "${video}")"
+  name="${abs##*/}"
+  if ! _jobs_capture vsha sha256_file "${abs}"; then
+    _jobs_result "" "" failed "cannot read video: ${name}" "${name}"
+    return "${E_INPUT}"
+  fi
+  if ! _jobs_capture msha jobs_model_sha256 "$(cfg model)"; then
+    _jobs_result "" "" failed "${JOBS_ERR:-cannot read the whisper model}" "${name}"
+    return "${E_DEPENDENCY}"
+  fi
+  id="$(job_id_compute "${vsha}" "$(cfg source)" "$(cfg target)" "${msha}")"
+  if [[ -n "${expect}" && "${id}" != "${expect}" ]]; then
+    log_error "job ${expect}: the model or language settings changed since the job was created (now job ${id})"
+    _jobs_result "${expect}" "" failed "model or language settings changed since the job was created; run dousub process to start a new job" "${name}"
+    return "${E_STATE}"
+  fi
+
+  # Cheap checks before taking the lock: finished jobs are skipped, and a job
+  # another process is working on is reported as busy.
+  lock="$(job_lock_path "${ws}" "${id}")"
+  if job_exists "${ws}" "${id}"; then
+    state="$(job_get "${ws}" "${id}" .state)" || return "$?"
+    case "${state}" in
+      "${S_PENDING_REVIEW}" | "${S_PREPARED}" | "${S_NEEDS_ATTENTION}" | "${S_COMPLETED}")
+        _jobs_result "${id}" "${state}" skipped "already processed (${state})" "${name}"
+        return 0
+        ;;
+    esac
+  fi
+  if ! jobs_lock_free "${lock}"; then
+    _jobs_result "${id}" "${state:-}" busy "another dousub process is working on this job" "${name}"
+    return 0
+  fi
+
+  if ! _jobs_capture engine transcribe_engine_version; then
+    _jobs_result "" "" failed "${JOBS_ERR:-whisper-cli is not available}" "${name}"
+    return "${E_DEPENDENCY}"
+  fi
+  out="$(with_lock "${lock}" _jobs_run_locked "${ws}" "${id}" "${abs}" "${vsha}" "${msha}" "${engine}" "${retry}")" || rc=$?
+  if [[ -z "${out}" && "${rc}" -eq "${E_LOCKED}" ]]; then
+    _jobs_result "${id}" "${state:-}" busy "another dousub process is working on this job" "${name}"
+    return 0
+  fi
+  if [[ -z "${out}" ]]; then
+    _jobs_result "${id}" "$(job_get "${ws}" "${id}" .state 2>/dev/null)" failed "internal error while processing (exit ${rc})" "${name}"
+    return "${E_GENERAL}"
+  fi
+  printf '%s\n' "${out##*$'\n'}"
+  return "${rc}"
+}
+
+# jobs_process_one WS VIDEO [RETRY_FAILED=0] [EXPECT_ID]: run the per-video
+# pipeline for VIDEO (config must be loaded) and print one JSON line
+#   {job_id, state, action, message, media_name}
+# where action is processed, resumed, skipped, busy or failed. Returns 0
+# unless the action is failed. With RETRY_FAILED=1 a FAILED job is rerun;
+# EXPECT_ID makes the run fail unless VIDEO still maps to that job.
+# Never exits the calling shell: every failure becomes a result line.
+jobs_process_one() {
+  local ws="$1" video="$2" retry="${3:-0}" expect="${4:-}" out="" rc=0
+  out="$(_jobs_process_inner "${ws}" "${video}" "${retry}" "${expect}")" || rc=$?
+  if [[ -z "${out}" ]]; then
+    ((rc)) || rc="${E_GENERAL}"
+    out="$(_jobs_result "" "" failed "internal error while processing (exit ${rc})" "${video##*/}")"
+  fi
+  printf '%s\n' "${out##*$'\n'}"
+  return "${rc}"
+}
