@@ -59,3 +59,78 @@ setup() {
     [ "$status" -eq "${E_INPUT}" ]
   done
 }
+
+# ---------------------------------------------------------------------------
+# SRT rendering
+# ---------------------------------------------------------------------------
+
+valid_cues() {
+  jq -c .cues "$(fixture contracts/review-valid.json)"
+}
+
+@test "subs_render_srt renders target text with numbering and blank separators" {
+  run subs_render_srt "$(valid_cues)" target
+  [ "$status" -eq 0 ]
+  local want
+  want="$(printf '%s\n' \
+    1 '00:00:05,080 --> 00:00:07,050' 'Suhu, masih inget gue?' '' \
+    2 '00:00:07,300 --> 00:00:09,800' 'Lo ngeracunin gue!' '' \
+    3 '00:00:21,000 --> 00:00:23,900' 'Ini namanya karma.')"
+  [ "$output" = "${want}" ]
+}
+
+@test "subs_render_srt source output uses LF only and ends with one newline" {
+  local out="${BATS_TEST_TMPDIR}/source.srt"
+  subs_render_srt "$(valid_cues)" source >"${out}"
+  run ! grep -q $'\r' "${out}"
+  [ "$(tail -c 1 "${out}" | od -An -c | tr -d ' ')" = '\n' ]
+  [ "$(tail -c 2 "${out}" | od -An -c | tr -d ' ')" != '\n\n' ]
+  grep -qx '大师，还记得我吗？' "${out}"
+  [ "$(grep -c -- '-->' "${out}")" -eq 3 ]
+  [ "$(sed -n 1p "${out}")" = 1 ]
+}
+
+@test "subs_render_srt bilingual puts target first, then source, in one block" {
+  run subs_render_srt "$(valid_cues)" bilingual
+  [ "$status" -eq 0 ]
+  [ "${lines[0]}" = 1 ]
+  [ "${lines[1]}" = '00:00:05,080 --> 00:00:07,050' ]
+  [ "${lines[2]}" = 'Suhu, masih inget gue?' ]
+  [ "${lines[3]}" = '大师，还记得我吗？' ]
+  [ "${lines[4]}" = 2 ]
+}
+
+@test "subs_render_srt keeps multi-line text and collapses blank lines" {
+  local cues
+  cues="$(jq -cn '[{start_ms: 0, end_ms: 1500, source_text: "第一行\r\n\r\n第二行", target_text: "  line one  \n\n \nline two\n"}]')"
+  run subs_render_srt "${cues}" bilingual
+  [ "$status" -eq 0 ]
+  [ "$output" = "$(printf '%s\n' 1 '00:00:00,000 --> 00:00:01,500' 'line one' 'line two' '第一行' '第二行')" ]
+}
+
+@test "subs_render_srt formats times beyond one hour like subs_ms_to_ts" {
+  local cues
+  cues='[{"start_ms":3725042,"end_ms":360000001,"source_text":"a","target_text":"b"}]'
+  run subs_render_srt "${cues}" target
+  [ "${lines[1]}" = "$(subs_ms_to_ts 3725042) --> $(subs_ms_to_ts 360000001)" ]
+  [ "${lines[1]}" = '01:02:05,042 --> 100:00:00,001' ]
+}
+
+@test "subs_render_srt prints nothing for an empty cue list" {
+  run subs_render_srt '[]' bilingual
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+}
+
+@test "subs_render_srt rejects a bad mode and bad cues" {
+  run subs_render_srt '[]' both
+  [ "$status" -eq "${E_USAGE}" ]
+  run subs_render_srt '{not json' target
+  [ "$status" -eq "${E_INPUT}" ]
+  run subs_render_srt '' target
+  [ "$status" -eq "${E_INPUT}" ]
+  run subs_render_srt '{"cues":[]}' target
+  [ "$status" -eq "${E_INPUT}" ]
+  run subs_render_srt '[{"start_ms":-5,"end_ms":10,"source_text":"a","target_text":"b"}]' target
+  [ "$status" -eq "${E_INPUT}" ]
+}
