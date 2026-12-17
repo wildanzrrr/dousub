@@ -57,7 +57,7 @@ that no command uses in v0.1 (`TRANSCRIBING → NEEDS_ATTENTION`, `PREPARED → 
 `NEEDS_ATTENTION → PENDING_REVIEW / QUEUED`, `FAILED → TRANSCRIBING`).
 
 - `PENDING_REVIEW`: the draft exists and no review has been accepted yet.
-- `PREPARED`: review material is ready. That means `review evidence` or `review prepare` ran, or `review submit` stored a `reviewed.json`. A `PREPARED` job **with** `reviewed.json` is what `finalize --ready` picks up.
+- `PREPARED`: review material is ready. That means `review evidence` or `review prepare` ran, or `review submit` stored a `reviewed.json`. A `PREPARED` (or `PENDING_REVIEW`) job **with** a `reviewed.json` (accepted, or waiting in `Review/<id>/`) is what `finalize --ready` picks up.
 - `NEEDS_ATTENTION`: a review was rejected (stale, unresolved or invalid) or publication failed. `error` says why and `recovery` gives the next command. An empty draft is not an error: the job goes to `PENDING_REVIEW` with `flags.empty_result: true`, and the reviewer confirms it with `no_dialogue`.
 - `FAILED`: probing, extraction or transcription failed. `dousub retry` resumes from the failed stage.
 - `COMPLETED`: validated and published. This is terminal.

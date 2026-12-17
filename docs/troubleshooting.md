@@ -195,10 +195,9 @@ dousub finalize 9aa4322a
 
 ### `nothing ready to finalize`
 
-`finalize --ready` only takes PREPARED jobs that have an accepted review or a
-`Review/<job_id>/reviewed.json`. If a review file exists but the job is still PENDING_REVIEW (no
-evidence, prepare or submit was run), submit it: `dousub review submit JOB_ID`. NEEDS_ATTENTION jobs
-are never picked up automatically; see [NEEDS_ATTENTION](hermes.md#7-needs_attention-what-it-means-and-how-to-resolve-it).
+`finalize --ready` only takes PREPARED or PENDING_REVIEW jobs that have an accepted review or a
+`Review/<job_id>/reviewed.json`. Check that the review file is at exactly that path. NEEDS_ATTENTION
+jobs are never picked up automatically; see [NEEDS_ATTENTION](hermes.md#7-needs_attention-what-it-means-and-how-to-resolve-it).
 
 ### `job … has no review yet (write PATH or run: dousub review submit … FILE)`
 

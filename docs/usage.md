@@ -334,7 +334,7 @@ dousub finalize JOB_ID | --ready [--json]
 Validates each review again and publishes `Output/<name>/` with the three SRT files and
 `review.json`, then marks the job COMPLETED.
 
-`--ready` finalizes every PREPARED job that has an accepted review, or a
+`--ready` finalizes every PREPARED or PENDING_REVIEW job that has an accepted review, or a
 `Review/<job_id>/reviewed.json` that was not submitted yet (it is imported through `review submit`
 first). A failing job becomes NEEDS_ATTENTION and the remaining jobs still run.
 

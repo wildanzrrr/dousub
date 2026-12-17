@@ -108,7 +108,7 @@ Then publish everything that is ready:
 dousub finalize --ready
 ```
 
-`--ready` picks up every PREPARED job with a `Review/<job_id>/reviewed.json`, imports it through the
+`--ready` picks up every PREPARED or PENDING_REVIEW job with a `Review/<job_id>/reviewed.json`, imports it through the
 same validation as `review submit`, and publishes `Output/<name>/`. A rejected review moves its job
 to NEEDS_ATTENTION with the reasons; the other jobs still publish.
 
