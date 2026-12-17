@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint (ShellCheck)
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make jq shellcheck
+      - uses: actions/checkout@v4
+      - run: make lint
+
+  test:
+    name: Unit tests (bats on Debian 13)
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git make bats jq ffmpeg util-linux gawk coreutils findutils
+      - uses: actions/checkout@v4
+      - run: make test
+      - run: make e2e-mock
+
+  build:
+    name: Build release tarball
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    needs: [lint, test]
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make jq tar gzip
+      - uses: actions/checkout@v4
+      - run: make dist
+      - name: Verify tarball runs
+        run: |
+          set -eu
+          v="$(cat VERSION)"
+          mkdir -p /tmp/unpack
+          tar -C /tmp/unpack -xzf "dist/dousub-${v}.tar.gz"
+          (cd dist && sha256sum -c "dousub-${v}.tar.gz.sha256")
+          /tmp/unpack/dousub-${v}/bin/dousub --version | grep -qx "dousub ${v}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dousub-dist
+          path: dist/
+          if-no-files-found: error
