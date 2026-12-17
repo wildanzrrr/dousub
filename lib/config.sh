@@ -11,6 +11,9 @@
 #   cfg source                       # -> zh
 
 # Built-in defaults. "model" empty means "$DOUSUB_DATA_DIR/models/<model_name>".
+# "initial_prompt" is passed to whisper-cli --prompt when set. When it is empty
+# and the source is zh, "zh_initial_prompt" is used instead: it nudges Whisper
+# towards Simplified Chinese with full-width punctuation.
 readonly DOUSUB_DEFAULTS_JSON='{
   "source": "zh",
   "target": "id",
@@ -22,7 +25,9 @@ readonly DOUSUB_DEFAULTS_JSON='{
   "cps_high": 20,
   "min_cue_ms": 700,
   "max_cue_ms": 7000,
-  "evidence_fps": 1
+  "evidence_fps": 1,
+  "initial_prompt": "",
+  "zh_initial_prompt": "以下是普通话的句子。"
 }'
 
 # Languages dousub knows how to label. Whisper code -> SRT file label.
