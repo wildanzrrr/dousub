@@ -391,6 +391,163 @@ install_apt_install() {
 }
 
 # ---------------------------------------------------------------------------
+# Downloads and verification
+# ---------------------------------------------------------------------------
+
+# install_file_size PATH: size in bytes.
+install_file_size() {
+  stat -c %s -- "$1"
+}
+
+# install_verify_sha256 PATH EXPECTED: succeed when PATH hashes to EXPECTED.
+install_verify_sha256() {
+  local path="$1" expected="$2" actual
+  actual="$(sha256_file "${path}")"
+  if [[ "${actual}" != "${expected}" ]]; then
+    log_error "checksum mismatch for ${path}: expected ${expected}, got ${actual}"
+    return 1
+  fi
+}
+
+# install_download URL DEST [--resume]: fetch URL into DEST with curl
+# (retries, redirects only to HTTPS). URL must be https:// or file:// (local
+# mirrors and tests). --resume continues a partial DEST with `curl -C -`.
+install_download() {
+  local url="$1" dest="$2" resume="${3:-}"
+  case "${url}" in
+    https://* | file://*) ;;
+    *) die "${E_INPUT}" "refusing to download from a non-HTTPS URL: ${url}" ;;
+  esac
+  local -a args=(--fail --location --retry 3 --retry-delay 2 --connect-timeout 30
+    --proto '=https,file' --proto-redir '=https' --output "${dest}")
+  if [[ "${resume}" == --resume ]]; then
+    args+=(--continue-at -)
+  fi
+  if [[ -t 2 ]]; then
+    args+=(--progress-bar)
+  else
+    args+=(--silent --show-error)
+  fi
+  curl "${args[@]}" --url "${url}" || {
+    log_error "download failed: ${url}"
+    return 1
+  }
+}
+
+# install_symlink_atomic TARGET LINK: point LINK at TARGET with a rename, so
+# LINK never disappears or points at a half-written target.
+install_symlink_atomic() {
+  local target="$1" link="$2" tmp
+  mkdir -p -- "$(dirname -- "${link}")"
+  tmp="${link}.tmp.$$"
+  ln -sfn -- "${target}" "${tmp}"
+  mv -Tf -- "${tmp}" "${link}"
+}
+
+# ---------------------------------------------------------------------------
+# whisper.cpp engine
+# ---------------------------------------------------------------------------
+
+install_engine_dir() { printf '%s/engine/whisper.cpp-%s\n' "$(config_data_dir)" "$1"; }
+install_whisper_link() { printf '%s/bin/whisper-cli\n' "$(config_data_dir)"; }
+
+# install_whisper_version BIN: print the version reported by `BIN --version`.
+install_whisper_version() {
+  local out
+  out="$("$1" --version 2>&1)" || return 1
+  out="${out##*version: }"
+  printf '%s\n' "${out%%$'\n'*}"
+}
+
+# install_whisper_runs BIN: BIN is executable, `--help` exits 0 and
+# `--version` reports a version.
+install_whisper_runs() {
+  local bin="$1" version
+  [[ -f "${bin}" && -x "${bin}" ]] || return 1
+  "${bin}" --help >/dev/null 2>&1 || return 1
+  version="$(install_whisper_version "${bin}")" || return 1
+  [[ -n "${version}" ]]
+}
+
+# install_build_whisper TAG URL SHA256 DEST_DIR: download the pinned source,
+# verify it BEFORE extracting, build only whisper-cli and install it into
+# DEST_DIR. The build directory is removed before the binary is verified, so
+# a binary that depends on build artefacts is rejected.
+#
+# GGML_NATIVE=ON (default) compiles for the CPU of this machine (AVX2/AVX-512
+# on amd64, dotprod/i8mm on arm64), which is markedly faster for CPU-only
+# inference. The engine is always built on the host that runs it. Set
+# DOUSUB_GGML_NATIVE=OFF when the data directory is copied to other hardware
+# or the VM may migrate to an older CPU.
+install_build_whisper() {
+  local tag="$1" url="$2" sha="$3" dest="$4"
+  local native="${DOUSUB_GGML_NATIVE:-ON}"
+  [[ "${native}" == ON || "${native}" == OFF ]] || die "${E_USAGE}" "DOUSUB_GGML_NATIVE must be ON or OFF"
+  require_cmd cmake make c++ tar gzip curl
+  local need_mb work tarball
+  need_mb="$(install_manifest .min_free_mb.tmp)"
+  install_check_space "${TMPDIR:-/tmp}" "${need_mb}" "the whisper.cpp build"
+
+  work="$(install_mktemp_dir build)"
+  tarball="${work}/whisper.cpp-${tag}.tar.gz"
+  log_info "downloading whisper.cpp ${tag}"
+  install_download "${url}" "${tarball}" || die "${E_DEPENDENCY}" "could not download whisper.cpp ${tag}"
+  install_verify_sha256 "${tarball}" "${sha}" ||
+    die "${E_VALIDATION}" "whisper.cpp ${tag} source failed checksum verification; nothing was built"
+
+  mkdir -p -- "${work}/src"
+  tar -xzf "${tarball}" -C "${work}/src" --strip-components=1 --no-same-owner ||
+    die "${E_DEPENDENCY}" "could not extract ${tarball}"
+  log_info "building whisper-cli ${tag} with ${INSTALL_OPT_JOBS} jobs (GGML_NATIVE=${native}); this takes several minutes"
+  cmake -S "${work}/src" -B "${work}/build" \
+    -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+    -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF -DWHISPER_BUILD_EXAMPLES=ON \
+    -DGGML_NATIVE="${native}" >&2 || die "${E_DEPENDENCY}" "cmake configure failed for whisper.cpp ${tag}"
+  cmake --build "${work}/build" --config Release -j "${INSTALL_OPT_JOBS}" --target whisper-cli >&2 ||
+    die "${E_DEPENDENCY}" "whisper.cpp ${tag} build failed"
+  local built="${work}/build/bin/whisper-cli"
+  [[ -f "${built}" && -x "${built}" ]] || die "${E_DEPENDENCY}" "build finished but ${built} is missing"
+
+  local stage="${dest}.new.$$"
+  rm -rf -- "${stage}"
+  mkdir -p -- "${stage}"
+  cp -- "${built}" "${stage}/whisper-cli"
+  chmod 0755 -- "${stage}/whisper-cli"
+  rm -rf -- "${work}"
+  if ! install_whisper_runs "${stage}/whisper-cli"; then
+    rm -rf -- "${stage}"
+    die "${E_DEPENDENCY}" "the built whisper-cli does not run once its build directory is removed"
+  fi
+  rm -rf -- "${dest}"
+  mv -T -- "${stage}" "${dest}"
+  log_info "installed whisper-cli $(install_whisper_version "${dest}/whisper-cli") in ${dest}"
+}
+
+# install_engine_step: provide $DATA/bin/whisper-cli. Uses --whisper-bin when
+# given, reuses an installed engine of the pinned tag that runs, else builds.
+install_engine_step() {
+  local link tag url sha dir bin
+  link="$(install_whisper_link)"
+  if [[ -n "${INSTALL_OPT_WHISPER_BIN}" ]]; then
+    bin="$(readlink -f -- "${INSTALL_OPT_WHISPER_BIN}")" || die "${E_NOT_FOUND}" "not found: ${INSTALL_OPT_WHISPER_BIN}"
+    install_whisper_runs "${bin}" || die "${E_DEPENDENCY}" "--whisper-bin ${bin} does not run (--help and --version must work)"
+    install_symlink_atomic "${bin}" "${link}"
+    log_info "using whisper-cli ${bin}"
+    return 0
+  fi
+  tag="$(install_manifest .whisper_cpp.tag)"
+  url="$(install_manifest .whisper_cpp.url)"
+  sha="$(install_manifest .whisper_cpp.sha256)"
+  dir="$(install_engine_dir "${tag}")"
+  if install_whisper_runs "${dir}/whisper-cli"; then
+    log_info "whisper.cpp ${tag} is already installed; skipping the build"
+  else
+    install_build_whisper "${tag}" "${url}" "${sha}" "${dir}"
+  fi
+  install_symlink_atomic "${dir}/whisper-cli" "${link}"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -411,4 +568,6 @@ install_main() {
     log_info "dependencies are installed. Now run 'bash $(printf '%q' "${DOUSUB_ROOT}/install.sh")' as your normal user"
     return 0
   fi
+  require_cmd jq curl sha256sum tar gzip flock
+  install_engine_step
 }
