@@ -9,6 +9,13 @@ setup() {
   mkdir -p "${V}"
 }
 
+# onset_s FILE: seconds at which the first audio becomes non-silent, on the
+# file's own timeline (ffmpeg rebases to the container start like players do).
+onset_s() {
+  ffmpeg -nostdin -i "$1" -map 0:a:0 -af silencedetect=n=-30dB:d=0.1 -f null - 2>&1 |
+    sed -n 's/.*silence_end: \([0-9.]*\).*/\1/p' | head -n 1
+}
+
 @test "media_ffprobe_bin and media_ffmpeg_bin honour overrides" {
   [ "$(media_ffprobe_bin)" = ffprobe ]
   [ "$(media_ffmpeg_bin)" = ffmpeg ]
@@ -89,6 +96,26 @@ setup() {
   [ "$(jq -r .video_start_ms <<<"$p")" = 0 ]
 }
 
+@test "offset maps WAV time to the video timeline (mp4, mkv, webm)" {
+  local ext f p off wav_on tl_on diff
+  for ext in mp4 mkv webm; do
+    f="${V}/shift.${ext}"
+    make_video "${f}" 3 1500 shift
+    p="$(media_probe "${f}")"
+    off="$(jq -r .offset_ms <<<"$p")"
+    media_extract_audio "${f}" "${V}/shift.${ext}.wav"
+    wav_on="$(onset_s "${V}/shift.${ext}.wav")"
+    tl_on="$(onset_s "${f}")"
+    [ -n "${wav_on}" ] && [ -n "${tl_on}" ]
+    # the tone starts 300 ms into an audio stream shifted by 1.5 s
+    diff="$(jq -n --argjson o "${off}" --argjson w "${wav_on}" --argjson t "${tl_on}" \
+      '(($w * 1000) + $o - ($t * 1000)) | fabs | round')"
+    echo "${ext}: offset=${off} wav_onset=${wav_on} timeline_onset=${tl_on} diff=${diff}"
+    ((diff <= 25))
+    (($(jq -n --argjson t "${tl_on}" '$t * 1000 | round') >= 1780))
+  done
+}
+
 @test "media_probe: missing file is E_NOT_FOUND" {
   run media_probe "${V}/nope.mp4"
   [ "$status" -eq "${E_NOT_FOUND}" ]
@@ -135,4 +162,49 @@ setup() {
   run media_require_audio '{"has_audio":false}' "无声 clip.mp4"
   [ "$status" -eq "${E_INPUT}" ]
   [[ "$output" == *"no audio stream in 无声 clip.mp4"* ]]
+}
+
+@test "media_extract_audio writes mono 16 kHz s16 PCM and leaves no temp files" {
+  local f="${V}/my clip 抽奖.mkv" out="${V}/out dir/audio 音频.wav"
+  make_video "${f}" 2
+  media_extract_audio "${f}" "${out}"
+  [ -s "${out}" ]
+  run ffprobe -v error -show_streams -of json "${out}"
+  [ "$(jq -r '.streams[0].codec_name' <<<"$output")" = pcm_s16le ]
+  [ "$(jq -r '.streams[0].sample_rate' <<<"$output")" = 16000 ]
+  [ "$(jq -r '.streams[0].channels' <<<"$output")" = 1 ]
+  [ -z "$(find "${V}/out dir" -name '*.tmp')" ]
+}
+
+@test "media_extract_audio replaces an existing WAV" {
+  make_video "${V}/a.webm" 1
+  printf 'stale' >"${V}/a.wav"
+  media_extract_audio "${V}/a.webm" "${V}/a.wav"
+  [ "$(head -c 4 "${V}/a.wav")" = RIFF ]
+}
+
+@test "media_extract_audio: no audio stream is E_INPUT and writes nothing" {
+  make_video "${V}/silent.mp4" 1 0 noaudio
+  export DOUSUB_TOOL_LOG="${BATS_TEST_TMPDIR}/tool.log"
+  run media_extract_audio "${V}/silent.mp4" "${V}/silent.wav"
+  [ "$status" -eq "${E_INPUT}" ]
+  [[ "$output" == *"audio extraction failed: silent.mp4"* ]]
+  [ ! -e "${V}/silent.wav" ]
+  [ -z "$(find "${V}" -name '*.tmp')" ]
+  [ -s "${DOUSUB_TOOL_LOG}" ]
+}
+
+@test "media_extract_audio: bad ordinal is E_USAGE, missing video is E_NOT_FOUND" {
+  make_video "${V}/a.mp4" 1
+  run media_extract_audio "${V}/a.mp4" "${V}/a.wav" x
+  [ "$status" -eq "${E_USAGE}" ]
+  run media_extract_audio "${V}/missing.mp4" "${V}/a.wav"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+}
+
+@test "media_extract_audio: out-of-range ordinal is E_INPUT" {
+  make_video "${V}/a.mp4" 1
+  run media_extract_audio "${V}/a.mp4" "${V}/a.wav" 3
+  [ "$status" -eq "${E_INPUT}" ]
+  [ ! -e "${V}/a.wav" ]
 }

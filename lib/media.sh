@@ -82,3 +82,23 @@ media_require_audio() {
   jq -e '.has_audio == true' <<<"${probe}" >/dev/null 2>&1 ||
     die "${E_INPUT}" "no audio stream in ${name}"
 }
+
+# media_extract_audio VIDEO WAV [AUDIO_ORDINAL=0]: write a mono 16 kHz signed
+# 16-bit PCM WAV of the given audio stream. WAV appears atomically. Dies E_INPUT.
+media_extract_audio() {
+  local video="$1" wav="$2" ordinal="${3:-0}" ffmpeg dir tmp
+  [[ -f "${video}" ]] || die "${E_NOT_FOUND}" "video not found: ${video}"
+  is_uint "${ordinal}" || die "${E_USAGE}" "invalid audio stream ordinal: ${ordinal}"
+  ffmpeg="$(media_ffmpeg_bin)"
+  _media_require_tool "${ffmpeg}"
+  dir="$(dirname -- "${wav}")"
+  mkdir -p -- "${dir}"
+  tmp="$(mktemp -- "${dir}/.$(basename -- "${wav}").XXXXXX.tmp")"
+  if ! "${ffmpeg}" -nostdin -v error -y -i "file:${video}" -map "0:a:${ordinal}" -vn \
+    -ac 1 -ar 16000 -c:a pcm_s16le -f wav "file:${tmp}" </dev/null 2>>"$(_media_tool_log)" ||
+    [[ ! -s "${tmp}" ]]; then
+    rm -f -- "${tmp}"
+    die "${E_INPUT}" "audio extraction failed: ${video##*/}"
+  fi
+  mv -f -- "${tmp}" "${wav}"
+}
