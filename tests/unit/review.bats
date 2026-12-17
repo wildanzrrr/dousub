@@ -346,3 +346,186 @@ assert_jpeg() {
   [ "$status" -eq 0 ]
   jq -e --arg id "${id}" '.job_id == $id and .ok and .video_file == "video.mp4" and .state == "PREPARED"' <<<"$output"
 }
+
+# ---------------------------------------------------------------------------
+# review submit
+# ---------------------------------------------------------------------------
+
+@test "review submit stores a valid review and moves the job to PREPARED" {
+  local id file
+  id="$(make_pending_job)"
+  mkdir -p "${WS}/Review/${id}"
+  file="${WS}/Review/${id}/reviewed.json"
+  make_review_for "${id}" >"${file}"
+  run --separate-stderr dousub --json review submit "${id}"
+  [ "$status" -eq 0 ]
+  jq -e --arg id "${id}" '.ok and .errors == [] and .job_id == $id and .state == "PREPARED"
+    and (.warnings | type) == "array"' <<<"$output"
+  local accepted
+  accepted="$(job_dir "${WS}" "${id}")/reviewed.json"
+  cmp "${accepted}" "${file}"
+  [ "$(job_get "${WS}" "${id}" .review_sha256)" = "$(sha256_file "${file}")" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+  [ "$(job_get "${WS}" "${id}" .stage)" = review ]
+  jq -e --argjson w "$(jq -c .warnings <<<"$output")" '.warnings == $w' "$(job_file "${WS}" "${id}")"
+  run find "$(job_dir "${WS}" "${id}")" -maxdepth 1 -name '.reviewed*'
+  [ -z "$output" ]
+}
+
+@test "review submit accepts an explicit FILE and prints a readable result" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/my review.json"
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/my review.json"
+  [ "$status" -eq 0 ]
+  [[ "$output" == "review OK: ${id} (PREPARED)"* ]]
+  [[ "$output" == *"warning: cue 3"* ]]
+  cmp "$(job_dir "${WS}" "${id}")/reviewed.json" "${BATS_TEST_TMPDIR}/my review.json"
+}
+
+@test "review submit rejects a stale hash with NEEDS_ATTENTION and E_VALIDATION" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" '.draft_sha256 = ("0" * 64)' >"${BATS_TEST_TMPDIR}/stale.json"
+  run --separate-stderr dousub --json review submit "${id}" "${BATS_TEST_TMPDIR}/stale.json"
+  [ "$status" -eq "${E_VALIDATION}" ]
+  jq -e '(.ok | not) and .state == "NEEDS_ATTENTION"
+    and ([.errors[].field] | index("draft_sha256"))' <<<"$output"
+  [ "$(job_get "${WS}" "${id}" .state)" = NEEDS_ATTENTION ]
+  [[ "$(job_get "${WS}" "${id}" .error)" == *"draft_sha256: does not match the job record"* ]]
+  [ "$(job_get "${WS}" "${id}" .recovery)" = "fix the review and run: dousub review submit ${id} ${BATS_TEST_TMPDIR}/stale.json" ]
+  [ ! -e "$(job_dir "${WS}" "${id}")/reviewed.json" ]
+  [ -z "$(job_get "${WS}" "${id}" .review_sha256)" ]
+  # Fixing the review and resubmitting recovers the job.
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/stale.json"
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/stale.json"
+  [ "$status" -eq 0 ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+  [ -z "$(job_get "${WS}" "${id}" .error)" ]
+}
+
+@test "review submit treats unresolved entries as invalid" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" '.review.unresolved = [{"at_ms": 1400, "reason": "name unclear: 王 or 黄?"}]' \
+    >"${BATS_TEST_TMPDIR}/r.json"
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/r.json"
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == "review REJECTED: ${id} (NEEDS_ATTENTION)"* ]]
+  [[ "$output" == *"fix the review and run: dousub review submit ${id}"* ]]
+  [ "$(job_get "${WS}" "${id}" .state)" = NEEDS_ATTENTION ]
+  [ "$(job_get "${WS}" "${id}" .error)" = "review rejected: unresolved: at 1400 ms: name unclear: 王 or 黄?" ]
+}
+
+@test "review submit refuses to replace a different accepted review without --replace" {
+  local id accepted
+  id="$(make_pending_job)"
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/a.json"
+  make_review_for "${id}" '.cues[0].target_text = "Guru, masih ingat aku?"' >"${BATS_TEST_TMPDIR}/b.json"
+  dousub -q review submit "${id}" "${BATS_TEST_TMPDIR}/a.json" >/dev/null
+  accepted="$(job_dir "${WS}" "${id}")/reviewed.json"
+  # The same bytes again are fine.
+  dousub -q review submit "${id}" "${BATS_TEST_TMPDIR}/a.json" >/dev/null
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/b.json"
+  [ "$status" -eq "${E_STATE}" ]
+  [[ "$stderr" == *"--replace"* ]]
+  cmp "${accepted}" "${BATS_TEST_TMPDIR}/a.json"
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/b.json" --replace
+  [ "$status" -eq 0 ]
+  cmp "${accepted}" "${BATS_TEST_TMPDIR}/b.json"
+  [ "$(job_get "${WS}" "${id}" .review_sha256)" = "$(sha256_file "${BATS_TEST_TMPDIR}/b.json")" ]
+}
+
+@test "review submit refuses COMPLETED jobs" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/r.json"
+  job_set_state "${WS}" "${id}" PREPARED
+  job_set_state "${WS}" "${id}" COMPLETED
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/r.json"
+  [ "$status" -eq "${E_STATE}" ]
+  [ ! -e "$(job_dir "${WS}" "${id}")/reviewed.json" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = COMPLETED ]
+}
+
+@test "review submit never uses a path from inside the review" {
+  local id
+  id="$(make_pending_job)"
+  mkdir -p "${BATS_TEST_TMPDIR}/elsewhere"
+  local target="${BATS_TEST_TMPDIR}/elsewhere/pwned.srt"
+  make_review_for "${id}" ". + {output: \"${target}\", output_name: \"../../escape\", path: \"${target}\"}" \
+    >"${BATS_TEST_TMPDIR}/evil.json"
+  run --separate-stderr dousub --json review submit "${id}" "${BATS_TEST_TMPDIR}/evil.json"
+  [ "$status" -eq "${E_VALIDATION}" ]
+  jq -e '[.errors[] | select(.reason == "unknown field") | .field] | sort == ["output", "output_name", "path"]' <<<"$output"
+  [ -z "$(ls -A "${BATS_TEST_TMPDIR}/elsewhere")" ]
+  [ ! -e "$(job_dir "${WS}" "${id}")/reviewed.json" ]
+  [ "$(job_get "${WS}" "${id}" .output_name)" = "clip 抽奖" ]
+}
+
+@test "review submit handles invalid JSON, missing files and bad usage" {
+  local id
+  id="$(make_pending_job)"
+  printf '{not json' >"${BATS_TEST_TMPDIR}/bad.json"
+  run --separate-stderr dousub --json review submit "${id}" "${BATS_TEST_TMPDIR}/bad.json"
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$(jq -r '.errors[0].reason' <<<"$output")" == "invalid JSON"* ]]
+  [ "$(job_get "${WS}" "${id}" .state)" = NEEDS_ATTENTION ]
+  run dousub review submit "${id}" "${BATS_TEST_TMPDIR}/missing.json"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+  run dousub review submit "${id}"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+  run dousub review submit
+  [ "$status" -eq "${E_USAGE}" ]
+  run dousub review submit "${id}" a b
+  [ "$status" -eq "${E_USAGE}" ]
+}
+
+@test "review submit holds the work lock" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/r.json"
+  exec {fd}>>"$(job_lock_path "${WS}" "${id}")"
+  flock -n "${fd}"
+  run --separate-stderr dousub review submit "${id}" "${BATS_TEST_TMPDIR}/r.json"
+  exec {fd}>&-
+  [ "$status" -eq "${E_LOCKED}" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PENDING_REVIEW ]
+}
+
+# ---------------------------------------------------------------------------
+# validate
+# ---------------------------------------------------------------------------
+
+@test "validate checks Review/<id>/reviewed.json without changing state" {
+  local id before
+  id="$(make_pending_job)"
+  run --separate-stderr dousub validate "${id}"
+  [ "$status" -eq "${E_NOT_FOUND}" ]
+  mkdir -p "${WS}/Review/${id}"
+  make_review_for "${id}" >"${WS}/Review/${id}/reviewed.json"
+  before="$(cat "$(job_file "${WS}" "${id}")")"
+  run --separate-stderr dousub --json validate "${id}"
+  [ "$status" -eq 0 ]
+  jq -e --arg f "${WS}/Review/${id}/reviewed.json" '.ok and .file == $f and .state == "PENDING_REVIEW"' <<<"$output"
+  make_review_for "${id}" '.review.frames_checked = false' >"${WS}/Review/${id}/reviewed.json"
+  run --separate-stderr dousub validate "${id}"
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == *"error:   review.frames_checked: must be true"* ]]
+  [ "$(cat "$(job_file "${WS}" "${id}")")" = "${before}" ]
+  [ ! -e "$(job_dir "${WS}" "${id}")/reviewed.json" ]
+}
+
+@test "validate prefers the accepted review in the job directory" {
+  local id
+  id="$(make_pending_job)"
+  make_review_for "${id}" >"${BATS_TEST_TMPDIR}/r.json"
+  dousub -q review submit "${id}" "${BATS_TEST_TMPDIR}/r.json" >/dev/null
+  mkdir -p "${WS}/Review/${id}"
+  printf 'junk' >"${WS}/Review/${id}/reviewed.json"
+  run --separate-stderr dousub --json validate "${id}"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .file <<<"$output")" = "$(job_dir "${WS}" "${id}")/reviewed.json" ]
+  [ "$(job_get "${WS}" "${id}" .state)" = PREPARED ]
+}
