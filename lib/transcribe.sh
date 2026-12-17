@@ -29,7 +29,7 @@ transcribe_whisper_bin() {
     printf '%s\n' "${bin}"
     return 0
   fi
-  die "${E_DEPENDENCY}" "whisper-cli not found (run 'dousub install' or set DOUSUB_WHISPER_BIN)"
+  die "${E_DEPENDENCY}" "whisper-cli not found (run 'bash install.sh' or set DOUSUB_WHISPER_BIN)"
 }
 
 # transcribe_engine_version: print the whisper.cpp version or 'unknown'.
@@ -61,7 +61,7 @@ transcribe_run() {
   local wav="$1" prefix="$2" source="$3" model="$4" threads="${5:-0}" prompt="${6:-}" dtw="${7:-}"
   local bin dir tmplog rc=0 tail_lines
   [[ -f "${wav}" ]] || die "${E_NOT_FOUND}" "audio not found: ${wav}"
-  [[ -f "${model}" && -r "${model}" ]] || die "${E_DEPENDENCY}" "whisper model not found: ${model} (run 'dousub install' or set DOUSUB_MODEL)"
+  [[ -f "${model}" && -r "${model}" ]] || die "${E_DEPENDENCY}" "whisper model not found: ${model} (run 'bash install.sh' or set DOUSUB_MODEL)"
   [[ "${source}" =~ ^([a-z]{2,3}|auto)$ ]] || die "${E_USAGE}" "invalid source language: ${source}"
   is_uint "${threads}" || die "${E_USAGE}" "invalid thread count: ${threads}"
   bin="$(transcribe_whisper_bin)" || exit "$?"
