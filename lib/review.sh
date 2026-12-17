@@ -500,7 +500,7 @@ EOF
 # ---------------------------------------------------------------------------
 
 # _review_run_job CMD...: run CMD in a subshell (so a failing job cannot stop
-# a batch), keep its stdout in _REVIEW_OUT and its last error message in
+# a batch), keep its stdout in _REVIEW_OUT and its error messages in
 # _REVIEW_ERR, and replay its stderr. Returns CMD's status.
 _review_run_job() {
   local outf errf rc=0
@@ -510,8 +510,9 @@ _review_run_job() {
   cat -- "${errf}" >&2
   declare -g _REVIEW_OUT _REVIEW_ERR
   _REVIEW_OUT="$(cat -- "${outf}")"
-  _REVIEW_ERR="$(grep '^error: ' "${errf}" | tail -n 1)" || true
-  _REVIEW_ERR="${_REVIEW_ERR#error: }"
+  # Every error line except the generic "publication failed" trailer, joined.
+  _REVIEW_ERR="$(sed -n 's/^error: //p' "${errf}" | grep -v '^publication failed; ' |
+    awk 'NR > 1 { printf "; " } { printf "%s", $0 }')" || true
   if ((rc != 0)) && [[ -z "${_REVIEW_ERR}" ]]; then
     _REVIEW_ERR="failed with exit status ${rc}"
   fi
@@ -651,4 +652,153 @@ EOF
     printf 'prepare: %d prepared, %d failed\n' "${ok}" "${failed}"
   fi
   ((failed == 0)) || return "${E_GENERAL}"
+}
+
+# ---------------------------------------------------------------------------
+# Validation results
+# ---------------------------------------------------------------------------
+
+# review_error_summary RESULT_JSON: one line naming the first three errors.
+# Unresolved entries read "unresolved: at <ms> ms: <reason>".
+review_error_summary() {
+  jq -r '
+    def fmt:
+      if .field == "review.unresolved" and (.reason | startswith("unresolved issue")) then
+        "unresolved: " + (.reason | sub("^unresolved issue:? ?"; ""))
+      else
+        (if .cue == null then "" else "cue \(.cue) " end) + "\(.field // "review"): \(.reason)"
+      end;
+    (.errors // [] | map(fmt)) as $e
+    | ($e[0:3] | join("; "))
+      + (if ($e | length) > 3 then " (and \(($e | length) - 3) more)" else "" end)
+  ' <<<"$1"
+}
+
+# _review_print_result RESULT_JSON: human-readable {ok, errors, warnings} list.
+_review_print_result() {
+  jq -r '
+    def where: if .cue == null then "" else "cue \(.cue) " end;
+    (if .ok then "review OK: \(.job_id) (\(.state))" else "review REJECTED: \(.job_id) (\(.state))" end),
+    (.errors[] | "  error:   \(where)\(.field // "review"): \(.reason)"),
+    (.warnings[] | "  warning: \(where)\(.message // .kind)")
+  ' <<<"$1"
+}
+
+# ---------------------------------------------------------------------------
+# dousub review submit
+# ---------------------------------------------------------------------------
+
+# _review_submit_locked WS ID FILE REPLACE: validate FILE against the job and,
+# when valid, store it as the accepted reviewed.json (state PREPARED). An
+# invalid review moves the job to NEEDS_ATTENTION. Prints the validation
+# result plus job_id and state as compact JSON and returns 0 or E_VALIDATION.
+# Runs under the work lock. Nothing inside FILE is ever used as a path.
+_review_submit_locked() {
+  local ws="$1" id="$2" file="$3" replace="$4" state jdir accepted snap
+  state="$(job_get "${ws}" "${id}" .state)" || return
+  case "${state}" in
+    "${S_PENDING_REVIEW}" | "${S_PREPARED}" | "${S_NEEDS_ATTENTION}") ;;
+    "${S_COMPLETED}") die "${E_STATE}" "job ${id} is COMPLETED; its published review cannot change" ;;
+    *) die "${E_STATE}" "job ${id} is ${state}; only a job awaiting review accepts a review" ;;
+  esac
+  [[ -f "${file}" ]] || die "${E_NOT_FOUND}" "review file not found: ${file}"
+  jdir="$(job_dir "${ws}" "${id}")"
+  accepted="$(review_accepted_path "${ws}" "${id}")"
+
+  # Validate and store the same bytes, even if FILE changes meanwhile.
+  snap="$(mktemp -- "${jdir}/.reviewed.json.XXXXXX.tmp")" || die "${E_GENERAL}" "cannot write to ${jdir}"
+  if ! cp -- "${file}" "${snap}"; then
+    rm -f -- "${snap}"
+    die "${E_INPUT}" "cannot read review file: ${file}"
+  fi
+  if [[ -f "${accepted}" ]] && ! cmp -s -- "${snap}" "${accepted}" && [[ "${replace}" != 1 ]]; then
+    rm -f -- "${snap}"
+    die "${E_STATE}" "job ${id} already has a different accepted review; use --replace to replace it"
+  fi
+
+  local result vrc=0
+  result="$(subs_validate_review "${snap}" "$(job_file "${ws}" "${id}")" "$(review_draft_path "${ws}" "${id}")")" || vrc=$?
+  if ((vrc != 0 && vrc != E_VALIDATION)); then
+    rm -f -- "${snap}"
+    return "${vrc}"
+  fi
+  local warnings
+  warnings="$(jq -c '.warnings' <<<"${result}")"
+  if ((vrc == 0)); then
+    chmod 0644 -- "${snap}"
+    mv -f -- "${snap}" "${accepted}"
+    job_update "${ws}" "${id}" '.review_sha256 = $s | .warnings = $w | .stage = "review"' \
+      --arg s "$(sha256_file "${accepted}")" --argjson w "${warnings}"
+    job_set_state "${ws}" "${id}" "${S_PREPARED}" "review accepted"
+    log_info "job ${id}: review accepted"
+  else
+    rm -f -- "${snap}"
+    local summary
+    summary="$(review_error_summary "${result}")"
+    job_update "${ws}" "${id}" '.warnings = $w' --argjson w "${warnings}"
+    job_set_state "${ws}" "${id}" "${S_NEEDS_ATTENTION}" "review rejected" "review rejected: ${summary}" \
+      "fix the review and run: dousub review submit ${id} $(printf '%q' "${file}")"
+    log_error "job ${id}: review rejected: ${summary}"
+  fi
+  jq -c --arg id "${id}" --arg state "$(job_get "${ws}" "${id}" .state)" \
+    '{job_id: $id, state: $state} + .' <<<"${result}"
+  return "${vrc}"
+}
+
+# dousub review submit JOB_ID [FILE] [--replace]
+cmd_review_submit() {
+  local want="" file="" replace=0
+  local -a pos=()
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        cat <<'EOF'
+Usage: dousub review submit JOB_ID [FILE] [--replace] [--json]
+
+Validate a reviewed.json against the job (identifiers, hashes, checks,
+unresolved issues, text and timing; see Review/REVIEW.md) and store it as the
+job's accepted review. FILE defaults to Review/<job_id>/reviewed.json.
+
+  valid    the review is stored and the job becomes PREPARED (ready to finalize)
+  invalid  the job becomes NEEDS_ATTENTION with the reasons; exit status 5
+
+An accepted review with different bytes is only replaced with --replace.
+COMPLETED jobs never accept a new review. Prints {ok, errors, warnings,
+job_id, state} with --json.
+EOF
+        return 0
+        ;;
+      --replace) replace=1 ;;
+      --json) DOUSUB_JSON=1 ;;
+      --) shift; pos+=("$@"); break ;;
+      -*) die "${E_USAGE}" "review submit: unknown option $1" ;;
+      *) pos+=("$1") ;;
+    esac
+    shift
+  done
+  ((${#pos[@]} >= 1 && ${#pos[@]} <= 2)) || die "${E_USAGE}" "usage: dousub review submit JOB_ID [FILE] [--replace]"
+  want="${pos[0]}"
+  local ws id rc=0 out
+  ws="$(workspace_require)" || exit "$?"
+  config_load
+  id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+  if ((${#pos[@]} == 2)); then
+    file="${pos[1]}"
+    [[ -f "${file}" ]] || die "${E_NOT_FOUND}" "review file not found: ${file}"
+    file="$(cd -- "$(dirname -- "${file}")" && pwd -P)/$(basename -- "${file}")"
+  else
+    file="$(review_pending_path "${ws}" "${id}")"
+    [[ -f "${file}" ]] || die "${E_NOT_FOUND}" "no review at ${file} (write it there or pass FILE)"
+  fi
+  out="$(with_lock "$(job_lock_path "${ws}" "${id}")" _review_submit_locked "${ws}" "${id}" "${file}" "${replace}")" || rc=$?
+  [[ -n "${out}" ]] || return "${rc}"
+  if _review_json_mode; then
+    jq . <<<"${out}"
+  else
+    _review_print_result "${out}"
+    if ((rc == E_VALIDATION)); then
+      printf 'fix the review and run: dousub review submit %s %q\n' "${id}" "${file}"
+    fi
+  fi
+  return "${rc}"
 }
