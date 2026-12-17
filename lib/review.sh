@@ -890,7 +890,7 @@ finalize_ready_jobs() {
     if [[ -f "$(review_accepted_path "${ws}" "${id}")" || -f "$(review_pending_path "${ws}" "${id}")" ]]; then
       printf '%s\n' "${id}"
     fi
-  done < <(job_list "${ws}" "${S_PREPARED}")
+  done < <(job_list "${ws}" "${S_PREPARED}" "${S_PENDING_REVIEW}")
 }
 
 # _finalize_attention WS ID ERROR RECOVERY: record a failed finalize.
