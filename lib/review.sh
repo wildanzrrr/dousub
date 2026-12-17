@@ -494,3 +494,161 @@ EOF
     printf '%s\n' "${evdir}"
   fi
 }
+
+# ---------------------------------------------------------------------------
+# dousub review prepare
+# ---------------------------------------------------------------------------
+
+# _review_run_job CMD...: run CMD in a subshell (so a failing job cannot stop
+# a batch), keep its stdout in _REVIEW_OUT and its last error message in
+# _REVIEW_ERR, and replay its stderr. Returns CMD's status.
+_review_run_job() {
+  local outf errf rc=0
+  outf="$(mktemp)" || die "${E_GENERAL}" "cannot create a temporary file"
+  errf="$(mktemp)" || die "${E_GENERAL}" "cannot create a temporary file"
+  ("$@") >"${outf}" 2>"${errf}" || rc=$?
+  cat -- "${errf}" >&2
+  declare -g _REVIEW_OUT _REVIEW_ERR
+  _REVIEW_OUT="$(cat -- "${outf}")"
+  _REVIEW_ERR="$(grep '^error: ' "${errf}" | tail -n 1)" || true
+  _REVIEW_ERR="${_REVIEW_ERR#error: }"
+  if ((rc != 0)) && [[ -z "${_REVIEW_ERR}" ]]; then
+    _REVIEW_ERR="failed with exit status ${rc}"
+  fi
+  rm -f -- "${outf}" "${errf}"
+  return "${rc}"
+}
+
+# _review_copy_video WS ID: put a verified real copy of the input video at
+# Review/<id>/video.<ext>. A copy that already matches the job is kept. A copy
+# whose sha256 differs from the job record is deleted and the call fails.
+_review_copy_video() {
+  local ws="$1" id="$2" ext src want dest tmp got
+  ext="$(review_video_ext "${ws}" "${id}")" || return
+  src="$(job_get "${ws}" "${id}" .input.path)" || return
+  want="$(job_get "${ws}" "${id}" .input.sha256)" || return
+  dest="$(review_dir "${ws}" "${id}")/video.${ext}"
+  if [[ -L "${dest}" ]]; then
+    rm -f -- "${dest}"
+  elif [[ -f "${dest}" ]] && [[ "$(sha256_file "${dest}")" == "${want}" ]]; then
+    log_debug "job ${id}: video copy already verified"
+    return 0
+  fi
+  [[ -f "${src}" ]] || die "${E_NOT_FOUND}" "job ${id}: input video missing: ${src}"
+  log_info "job ${id}: copying video to $(dirname -- "${dest}")"
+  tmp="$(mktemp -- "$(dirname -- "${dest}")/.video.${ext}.XXXXXX.tmp")"
+  if ! _review_copy_file "${src}" "${tmp}"; then
+    rm -f -- "${tmp}"
+    die "${E_GENERAL}" "job ${id}: could not copy ${src}"
+  fi
+  got="$(sha256_file "${tmp}")" || { rm -f -- "${tmp}"; return "${E_GENERAL}"; }
+  if [[ "${got}" != "${want}" ]]; then
+    rm -f -- "${tmp}" "${dest}"
+    die "${E_INPUT}" "job ${id}: copied video does not match the job record (input changed since transcription, or the copy is corrupt)"
+  fi
+  chmod 0644 -- "${tmp}"
+  mv -f -- "${tmp}" "${dest}"
+}
+
+# _review_prepare_locked WS ID: build the portable Review/<id>/ folder and
+# move PENDING_REVIEW to PREPARED. Never touches Review/<id>/reviewed.json.
+_review_prepare_locked() {
+  local ws="$1" id="$2" state
+  state="$(job_get "${ws}" "${id}" .state)" || return
+  case "${state}" in
+    "${S_PENDING_REVIEW}" | "${S_PREPARED}" | "${S_NEEDS_ATTENTION}") ;;
+    *) die "${E_STATE}" "job ${id} is ${state}; only jobs awaiting review can be prepared" ;;
+  esac
+  _review_require_draft "${ws}" "${id}"
+  _review_ensure_instructions "${ws}"
+  _review_write_request_files "${ws}" "${id}"
+  _review_copy_video "${ws}" "${id}"
+  if [[ "${state}" == "${S_PENDING_REVIEW}" ]]; then
+    job_set_state "${ws}" "${id}" "${S_PREPARED}" "review folder prepared"
+  fi
+}
+
+# review_prepare_result_json WS ID: describe a prepared folder.
+review_prepare_result_json() {
+  local ws="$1" id="$2" rdir ext
+  rdir="$(review_dir "${ws}" "${id}")"
+  ext="$(review_video_ext "${ws}" "${id}")" || return
+  jq -c --arg dir "${rdir}" --arg video "video.${ext}" '
+    {job_id: .job_id, state: .state, ok: true, review_dir: $dir, video_file: $video,
+     request_path: "\($dir)/request.json", draft_path: "\($dir)/draft.json",
+     review_output_path: "\($dir)/reviewed.json"}' "$(job_file "${ws}" "${id}")"
+}
+
+# dousub review prepare JOB_ID | --pending
+cmd_review_prepare() {
+  local want="" pending=0
+  while (($#)); do
+    case "$1" in
+      -h | --help)
+        cat <<'EOF'
+Usage: dousub review prepare JOB_ID | --pending [--json]
+
+Build a self-contained Review/<job_id>/ folder for a reviewer on another
+machine (Codex desktop or a person):
+  video.<ext>    a real copy of the input, verified against the job's sha256
+  request.json   identifiers the review must echo back
+  draft.json     the draft to correct and translate
+and Review/REVIEW.md, the reviewer guide. No symlinks are used.
+
+Re-running is safe: a verified video is not copied again and an existing
+Review/<job_id>/reviewed.json is never touched. PENDING_REVIEW jobs move to
+PREPARED. --pending prepares every PENDING_REVIEW job and prints a summary.
+EOF
+        return 0
+        ;;
+      --pending) pending=1 ;;
+      --json) DOUSUB_JSON=1 ;;
+      -*) die "${E_USAGE}" "review prepare: unknown option $1" ;;
+      *)
+        [[ -z "${want}" ]] || die "${E_USAGE}" "review prepare: only one JOB_ID is accepted"
+        want="$1"
+        ;;
+    esac
+    shift
+  done
+  if [[ -n "${want}" && "${pending}" == 1 ]] || [[ -z "${want}" && "${pending}" == 0 ]]; then
+    die "${E_USAGE}" "usage: dousub review prepare JOB_ID | --pending"
+  fi
+  local ws id rc=0
+  ws="$(workspace_require)" || exit "$?"
+
+  if [[ -n "${want}" ]]; then
+    id="$(job_resolve "${ws}" "${want}")" || exit "$?"
+    with_lock "$(job_lock_path "${ws}" "${id}")" _review_prepare_locked "${ws}" "${id}" || rc=$?
+    ((rc == 0)) || return "${rc}"
+    if _review_json_mode; then
+      review_prepare_result_json "${ws}" "${id}" | jq .
+    else
+      review_dir "${ws}" "${id}"
+    fi
+    return 0
+  fi
+
+  local -a ids=() results=()
+  local ok=0 failed=0
+  mapfile -t ids < <(job_list "${ws}" "${S_PENDING_REVIEW}")
+  for id in "${ids[@]}"; do
+    if _review_run_job with_lock "$(job_lock_path "${ws}" "${id}")" _review_prepare_locked "${ws}" "${id}"; then
+      ok=$((ok + 1))
+      results+=("$(review_prepare_result_json "${ws}" "${id}")")
+    else
+      failed=$((failed + 1))
+      results+=("$(jq -cn --arg id "${id}" --arg err "${_REVIEW_ERR}" '{job_id: $id, ok: false, error: $err}')")
+    fi
+  done
+  local summary
+  summary="$(printf '%s\n' "${results[@]}" | jq -s --argjson ok "${ok}" --argjson failed "${failed}" \
+    '{prepared: $ok, failed: $failed, jobs: map(select(. != null))}')"
+  if _review_json_mode; then
+    printf '%s\n' "${summary}"
+  else
+    jq -r '.jobs[] | if .ok then "prepared \(.job_id)  \(.review_dir)" else "failed   \(.job_id)  \(.error)" end' <<<"${summary}"
+    printf 'prepare: %d prepared, %d failed\n' "${ok}" "${failed}"
+  fi
+  ((failed == 0)) || return "${E_GENERAL}"
+}
