@@ -46,6 +46,41 @@ jobs:
       - name: End-to-end (mock whisper)
         run: su tester -c 'make e2e-mock'
 
+  install:
+    name: Installer (real whisper.cpp build, amd64, no model)
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    needs: [lint]
+    timeout-minutes: 30
+    steps:
+      - name: Prepare a minimal server with an unprivileged sudo user
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git sudo
+          useradd --create-home --shell /bin/bash tester
+          echo 'tester ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/tester
+      - uses: actions/checkout@v7
+      - name: Install as the unprivileged user
+        run: |
+          chown -R tester:tester "$GITHUB_WORKSPACE"
+          su tester -c 'bash install.sh --yes --skip-model'
+      - name: Verify the installed launcher and engine
+        run: |
+          su tester -c '
+            set -eu
+            export PATH="$HOME/.local/bin:$PATH"
+            dousub --version
+            "$HOME/.local/share/dousub/bin/whisper-cli" --version
+            dousub --json doctor | tee /tmp/doctor.json || true
+            jq -e ".checks[] | select(.name == \"whisper-cli\") | .status == \"ok\"" /tmp/doctor.json
+          '
+      - name: Reinstall reuses the engine
+        run: su tester -c 'bash install.sh --yes --skip-model' 2>&1 | tee /tmp/reinstall.log && grep -q 'skipping the build' /tmp/reinstall.log
+      - name: Uninstall keeps settings
+        run: |
+          su tester -c 'bash install.sh --uninstall --yes'
+          su tester -c 'test -f "$HOME/.config/dousub/settings.json" && ! test -e "$HOME/.local/bin/dousub"'
+
   build:
     name: Build release tarball
     runs-on: ubuntu-latest
