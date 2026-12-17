@@ -489,3 +489,191 @@ has_error() {
   run subs_output_files ../evil zh id
   [ "$status" -eq "${E_INPUT}" ]
 }
+
+# ---------------------------------------------------------------------------
+# Publication
+# ---------------------------------------------------------------------------
+
+teardown() {
+  # Read-only test directories must be writable again for cleanup.
+  chmod -R u+w "${BATS_TEST_TMPDIR}" 2>/dev/null || true
+}
+
+# assert_root_entries ROOT EXPECTED...: ROOT holds exactly these entries
+# (hidden ones included), so no staging directory was left behind.
+assert_root_entries() {
+  local root="$1" got want
+  shift
+  got="$(find "${root}" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)"
+  want="$(if (($#)); then printf '%s\n' "$@" | sort; fi)"
+  [ "${got}" = "${want}" ]
+}
+
+@test "publish: writes all tracks and provenance with spaces and CJK names" {
+  make_case
+  local review root="${CASE}/Output 输出" name="chouju karma 抽奖"
+  review="$(case_review review-valid.json)"
+  run --separate-stderr subs_publish "${JOB}" "${review}" "${root}" "${name}"
+  [ "$status" -eq 0 ]
+  [ "$(jq -r .dir <<<"$output")" = "${root}/${name}" ]
+  [ "$(jq -c .files <<<"$output")" = '["chouju karma 抽奖.zh-CN.srt","chouju karma 抽奖.id.srt","chouju karma 抽奖.bilingual.srt","review.json"]' ]
+  assert_root_entries "${root}" "${name}"
+  assert_root_entries "${root}/${name}" "${name}.zh-CN.srt" "${name}.id.srt" "${name}.bilingual.srt" review.json
+
+  local dir="${root}/${name}"
+  [ "$(cat "${dir}/${name}.id.srt")" = "$(subs_render_srt "$(valid_cues)" target)" ]
+  [ "$(cat "${dir}/${name}.zh-CN.srt")" = "$(subs_render_srt "$(valid_cues)" source)" ]
+  [ "$(cat "${dir}/${name}.bilingual.srt")" = "$(subs_render_srt "$(valid_cues)" bilingual)" ]
+  [ "$(stat -c %a "${dir}")" = 755 ]
+  [ "$(stat -c %a "${dir}/review.json")" = 644 ]
+
+  local prov="${dir}/review.json"
+  [ "$(jq -r .review_sha256 "${prov}")" = "$(sha256_file "${review}")" ]
+  [ "$(jq -r .dousub_version "${prov}")" = "$(cat "${DOUSUB_ROOT}/VERSION")" ]
+  [ "$(jq -r .video_sha256 "${prov}")" = "${VSHA}" ]
+  jq -e --slurpfile j "${JOB}" '
+    .schema_version == 1
+    and .job_id == $j[0].job_id
+    and .draft_sha256 == $j[0].draft_sha256
+    and .media_name == "chouju karma 抽奖.mp4"
+    and .source == "zh" and .target == "id" and .duration_ms == 24660
+    and .engine == {name: "whisper.cpp", version: "1.8.2", model_sha256: $j[0].settings.model_sha256}
+    and .reviewer == "fixture"
+    and .files == {source: "chouju karma 抽奖.zh-CN.srt", target: "chouju karma 抽奖.id.srt", bilingual: "chouju karma 抽奖.bilingual.srt"}
+    and .cue_count == 3
+    and .warnings == []
+    and (.published_at | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+    and (keys == (["schema_version", "job_id", "video_sha256", "draft_sha256", "review_sha256", "media_name",
+                   "source", "target", "duration_ms", "engine", "reviewer", "files", "cue_count", "warnings",
+                   "published_at", "dousub_version"] | sort))
+  ' "${prov}"
+}
+
+@test "publish: published tracks reparse to the reviewed timings" {
+  make_case
+  local root="${CASE}/Output"
+  subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" clip >/dev/null
+  local f
+  for f in clip.zh-CN.srt clip.id.srt clip.bilingual.srt; do
+    [ "$(subs_parse_srt "${root}/clip/${f}" | jq -c 'map([.start_ms, .end_ms])')" = '[[5080,7050],[7300,9800],[21000,23900]]' ]
+  done
+}
+
+@test "publish: records warnings without their messages" {
+  make_case
+  local root="${CASE}/Output" review
+  review="$(case_review review-valid.json '.cues[0].end_ms = 5500')"
+  subs_publish "${JOB}" "${review}" "${root}" computed >/dev/null
+  [ "$(jq -c .warnings "${root}/computed/review.json")" = '[{"cue":1,"kind":"cps","level":"high","value":45.2},{"cue":1,"kind":"short","level":"warn","value":420}]' ]
+  subs_publish "${JOB}" "${review}" "${root}" given '[{"cue":2,"kind":"cps","level":"warn","value":18.2,"message":"m"}]' >/dev/null
+  [ "$(jq -c .warnings "${root}/given/review.json")" = '[{"cue":2,"kind":"cps","level":"warn","value":18.2}]' ]
+}
+
+@test "publish: a no-dialogue review publishes empty tracks" {
+  make_case
+  local root="${CASE}/Output"
+  subs_publish "${JOB}" "$(case_review review-no-dialogue.json)" "${root}" quiet >/dev/null
+  [ ! -s "${root}/quiet/quiet.id.srt" ]
+  [ ! -s "${root}/quiet/quiet.bilingual.srt" ]
+  [ "$(jq .cue_count "${root}/quiet/review.json")" -eq 0 ]
+}
+
+@test "publish: refuses to overwrite an existing output directory" {
+  make_case
+  local root="${CASE}/Output"
+  mkdir -p "${root}/clip"
+  printf 'keep me\n' >"${root}/clip/old.srt"
+  run subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" clip
+  [ "$status" -eq "${E_STATE}" ]
+  [ "$(cat "${root}/clip/old.srt")" = 'keep me' ]
+  assert_root_entries "${root}/clip" old.srt
+  assert_root_entries "${root}" clip
+  # A second publish of the same name is refused too.
+  subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" fresh >/dev/null
+  run subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" fresh
+  [ "$status" -eq "${E_STATE}" ]
+  assert_root_entries "${root}" clip fresh
+}
+
+@test "publish: rejects unsafe output names before touching the disk" {
+  make_case
+  local root="${CASE}/Output" bad
+  mkdir -p "${root}"
+  for bad in "" . .. ../escape a/b .hidden; do
+    run subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" "${bad}"
+    [ "$status" -eq "${E_INPUT}" ]
+  done
+  assert_root_entries "${root}"
+  [ ! -e "${CASE}/escape" ]
+}
+
+@test "publish: an invalid review publishes nothing" {
+  make_case
+  local root="${CASE}/Output"
+  mkdir -p "${root}"
+  run subs_publish "${JOB}" "$(case_review review-overlap.json)" "${root}" clip
+  [ "$status" -eq "${E_VALIDATION}" ]
+  [[ "$output" == *"cue 2 start_ms: overlaps cue 1"* ]]
+  assert_root_entries "${root}"
+}
+
+@test "publish: a read-only output root is left untouched" {
+  make_case
+  local root="${CASE}/Output"
+  mkdir -p "${root}"
+  chmod 0555 "${root}"
+  run subs_publish "${JOB}" "$(case_review review-valid.json)" "${root}" clip
+  [ "$status" -eq "${E_GENERAL}" ]
+  assert_root_entries "${root}"
+}
+
+@test "publish: a failure while reparsing leaves no output and no staging dir" {
+  make_case
+  local root="${CASE}/Output" review
+  review="$(case_review review-valid.json)"
+  mkdir -p "${root}"
+  # Fail after the staged files were written, and record what was seen.
+  subs_parse_srt() {
+    [[ -s "$1" ]] && printf '%s\n' "$1" >>"${CASE}/seen"
+    return "${E_INPUT}"
+  }
+  run subs_publish "${JOB}" "${review}" "${root}" clip
+  [ "$status" -eq "${E_GENERAL}" ]
+  grep -q '/Output/\.staging-[^/]*/clip\.zh-CN\.srt$' "${CASE}/seen"
+  assert_root_entries "${root}"
+}
+
+@test "publish: a reparse mismatch leaves no output and no staging dir" {
+  make_case
+  local root="${CASE}/Output" review
+  review="$(case_review review-valid.json)"
+  mkdir -p "${root}"
+  subs_parse_srt() { printf '%s\n' '[{"index":1,"start_ms":5080,"end_ms":7050,"text":"wrong"}]'; }
+  run subs_publish "${JOB}" "${review}" "${root}" clip
+  [ "$status" -eq "${E_GENERAL}" ]
+  [[ "$output" == *"does not match the review after reparsing"* ]]
+  assert_root_entries "${root}"
+}
+
+@test "publish: a failed final rename leaves no output and no staging dir" {
+  make_case
+  local root="${CASE}/Output" review
+  review="$(case_review review-valid.json)"
+  mkdir -p "${root}"
+  mv() { return 1; }
+  run subs_publish "${JOB}" "${review}" "${root}" clip
+  [ "$status" -eq "${E_GENERAL}" ]
+  unset -f mv
+  assert_root_entries "${root}"
+}
+
+@test "publish: the review file cannot choose where output goes" {
+  make_case
+  local root="${CASE}/Output" review
+  review="$(case_review review-valid.json '.output_name = "../../evil" | .dir = "/tmp"')"
+  mkdir -p "${root}"
+  run subs_publish "${JOB}" "${review}" "${root}" clip
+  [ "$status" -eq "${E_VALIDATION}" ]
+  assert_root_entries "${root}"
+  [ ! -e "${CASE}/evil" ]
+}
