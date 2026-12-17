@@ -612,3 +612,55 @@ data_dir() {
   exec {fd}>&-
   [ "$status" -eq "${E_LOCKED}" ]
 }
+
+# --- uninstall -------------------------------------------------------------
+
+@test "uninstall removes the program but keeps settings, models and workspaces" {
+  require_curl
+  run_install
+  [ "$status" -eq 0 ]
+  printf '{"target":"en"}\n' >"${XDG_CONFIG_HOME}/dousub/settings.json"
+  printf 'model\n' >"$(data_dir)/models/ggml-large-v3-turbo.bin"
+  make_workspace "${BATS_TEST_TMPDIR}/ws"
+  run "${DOUSUB_ROOT}/install.sh" --uninstall --yes
+  [ "$status" -eq 0 ]
+  [ ! -e "${HOME}/.local/bin/dousub" ]
+  [ ! -L "$(data_dir)/current" ]
+  [ ! -e "$(data_dir)/app" ]
+  [ ! -e "$(data_dir)/engine" ]
+  [ ! -e "$(data_dir)/bin" ]
+  [ -f "$(data_dir)/models/ggml-large-v3-turbo.bin" ]
+  [ "$(jq -r .target "${XDG_CONFIG_HOME}/dousub/settings.json")" = en ]
+  [ -d "${BATS_TEST_TMPDIR}/ws/.dousub" ]
+  [[ "$output" == *"Models kept"* ]]
+  run ! grep -q '^apt-get' "${DOUSUB_STUB_LOG}"
+}
+
+@test "uninstall --purge-models also deletes models" {
+  require_curl
+  run_install
+  printf 'model\n' >"$(data_dir)/models/ggml-large-v3-turbo.bin"
+  run "${DOUSUB_ROOT}/install.sh" --uninstall --purge-models --yes
+  [ "$status" -eq 0 ]
+  [ ! -e "$(data_dir)/models" ]
+  [ -f "${XDG_CONFIG_HOME}/dousub/settings.json" ]
+}
+
+@test "uninstall works from the installed copy and needs --yes without a TTY" {
+  require_curl
+  run_install
+  run "$(data_dir)/current/install.sh" --uninstall </dev/null
+  [ "$status" -eq "${E_USAGE}" ]
+  [ -L "${HOME}/.local/bin/dousub" ]
+  run "$(data_dir)/current/install.sh" --uninstall --yes
+  [ "$status" -eq 0 ]
+  [ ! -e "$(data_dir)/app" ]
+}
+
+@test "uninstall leaves a launcher that is not ours" {
+  mkdir -p "${HOME}/.local/bin"
+  printf 'mine\n' >"${HOME}/.local/bin/dousub"
+  run "${DOUSUB_ROOT}/install.sh" --uninstall --yes
+  [ "$status" -eq 0 ]
+  [ "$(cat "${HOME}/.local/bin/dousub")" = mine ]
+}
