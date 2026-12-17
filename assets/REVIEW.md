@@ -41,9 +41,10 @@ On the server you can also run `dousub review evidence <job_id>`. It writes into
 
 | File | What it is |
 |---|---|
-| `index.json` | One entry per draft cue: `n`, `start_ms`, `end_ms`, `source_text`, `frame`, `audio`. |
+| `index.json` | One entry per draft cue: `n`, `start_ms`, `end_ms`, `source_text`, `frame`, `audio`, `asr_text`. |
 | `cue-NNN.jpg` | One frame at the middle of cue NNN (at most 720 px on the long side). |
 | `cue-NNN.wav` | The audio of cue NNN, 300 ms before to 300 ms after, mono 16 kHz. |
+| `asr_text` (in `index.json`) | A second, independent speech-recognition pass over `cue-NNN.wav` alone (no prompt, no surrounding context). `""` means the recognizer heard no speech there; `null` means it was not run. |
 | `contact.jpg` | A contact sheet of the whole video, about one frame per second, left to right and top to bottom. |
 
 Douyin clips usually carry burned-in Chinese captions. The cue frames let you read them, and
@@ -121,17 +122,35 @@ Any entry blocks publication on purpose. A person resolves it later and resubmit
 
 ### If you cannot see or hear the media
 
-If the video will not open, you cannot hear the audio, or you can only read the draft text,
-do not pretend otherwise. Record the limitation and stop:
+If the video will not open, or you can only read the draft text, do not pretend otherwise.
+Record the limitation and stop:
 
-- Add an `unresolved` entry such as `{"at_ms": 0, "reason": "audio could not be inspected"}`.
+- Add an `unresolved` entry such as `{"at_ms": 0, "reason": "frames could not be inspected"}`.
 - Set the matching check (`audio_checked` or `frames_checked`) to `false`.
 - Save the file and submit it. dousub marks the job NEEDS_ATTENTION with your reason.
 
-Never invent dialogue, names or translations that you could not check. If you can see frames
-but not hear audio, the burned-in captions in `cue-NNN.jpg` and `contact.jpg` are still
-useful evidence. Note in `notes` what you relied on, and still record the missing audio check
-in `unresolved`.
+Never invent dialogue, names or translations that you could not check.
+
+### Audio check without listening (ASR cross-check)
+
+Many agents can see images but cannot play audio. Such an agent may still set
+`audio_checked: true` **only** when it has done this for **every** cue:
+
+1. Compare three independent readings of the line: the draft `source_text` (full-clip
+   recognition), `asr_text` (recognition of that cue's audio snippet alone) and the burned-in
+   caption you read from `cue-NNN.jpg`.
+2. Accept a wording when at least two readings agree, or when the caption is clearly legible
+   and matches the scene. Homophones (毒/读, 是/事) are usually settled by the caption.
+3. Use `asr_text` to check timing: an empty `asr_text` for a cue that has dialogue in the draft
+   means the cue is mistimed or there is no speech there. Fix the times or the cue, or record
+   it as unresolved.
+4. When the readings disagree and no caption settles it, put the cue in `unresolved` with the
+   competing readings in `reason`.
+5. Write `audio: asr-crosscheck` in `review.notes`. An agent that actually listened writes
+   `audio: listened`.
+
+If `asr_text` is `null` (cross-check disabled) and you cannot listen, the audio check was not
+done. Set `audio_checked: false` and add an `unresolved` entry.
 
 ## 6. Submitting
 

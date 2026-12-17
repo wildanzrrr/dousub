@@ -37,7 +37,7 @@ This is the only file you write for a job. Save it at `review_output_path` from
 |---|---|
 | `schema_version` | Always `1`. |
 | `job_id`, `video_sha256`, `draft_sha256`, `source`, `target`, `duration_ms` | Copy exactly from `request` (`request.json`). |
-| `review.audio_checked` | `true` only if you listened to every cue (or its `cue-NNN.wav`). |
+| `review.audio_checked` | `true` only if you listened to every cue (`cue-NNN.wav`), or did the ASR cross-check in REVIEW.md for every cue. Say which in `notes`. |
 | `review.frames_checked` | `true` only if you looked at the frames (`cue-NNN.jpg`, `contact.jpg` or the video). |
 | `review.timing_checked` | `true` only if you checked every start and end against the audio. |
 | `review.reviewer` | Optional string, for example `"hermes-agent"`. |

@@ -34,9 +34,10 @@ SRT files by hand.
 - A workspace exists. It is a folder with `Input/`, `Review/`, `Output/` and `.dousub/`. Run
   commands from inside it, or pass `--workspace DIR`. Create one with `dousub init DIR`.
 - You can look at images with `vision_analyze`. Reviewing needs it to read on-screen text.
-- You can listen to audio, either natively or with an audio-capable tool, on the `cue-NNN.wav`
-  snippets. If you cannot, tell the user before you start. Every job you review would end in
-  NEEDS_ATTENTION, because an audio check you did not do must never be marked as done.
+- Audio: if you can listen (natively or with an audio-capable tool), use the `cue-NNN.wav`
+  snippets. If you cannot, use the **ASR cross-check** in `REVIEW.md`: compare each cue's
+  `source_text`, its independent re-recognition `asr_text` and the burned-in caption. Never
+  mark an audio check as done when you did neither.
 - Privacy: dousub never uploads anything, but frames and audio you inspect may be sent to your
   model provider. Make sure the user is fine with that.
 
@@ -87,7 +88,9 @@ FAILED. Only `review submit` and `finalize` decide whether a review is good. Nev
    `submit_command`.
 4. **Extract evidence.** Run `dousub review evidence ID --json`. It returns `evidence_dir` and
    `index`: one entry per draft cue with `n`, `start_ms`, `end_ms`, `source_text`, `frame`
-   (`cue-NNN.jpg`) and `audio` (`cue-NNN.wav`), plus `contact_sheet` (`contact.jpg`).
+   (`cue-NNN.jpg`), `audio` (`cue-NNN.wav`) and `asr_text` (an independent re-recognition of
+   that cue's audio alone), plus `contact_sheet` (`contact.jpg`). This step runs Whisper once
+   per cue, so it can take a minute or two per clip on CPU.
 5. **Read the draft.** Use `read_file` on `draft_path` and on `evidence_dir/index.json`.
 6. **Inspect the media.**
    - Use `vision_analyze` on `contact.jpg` for an overview: who is on screen, scene changes,
@@ -95,8 +98,11 @@ FAILED. Only `review submit` and `finalize` decide whether a review is good. Nev
    - Use `vision_analyze` on each `cue-NNN.jpg`. Ask it to transcribe the burned-in Chinese
      caption exactly. Compare it with the cue's `source_text`. The captions are the strongest
      cross-check for speech-recognition errors such as homophones, names and dropped words.
-   - Listen to each `cue-NNN.wav` (cue time plus or minus 300 ms) to confirm the words and
-     where the line starts and ends.
+   - Audio: listen to each `cue-NNN.wav` (cue time plus or minus 300 ms) if you can.
+     Otherwise do the ASR cross-check: accept a wording when two of `source_text`,
+     `asr_text` and the caption agree; treat an empty `asr_text` as a timing problem; put
+     unsettled disagreements in `unresolved` with the competing readings.
+     Write `audio: listened` or `audio: asr-crosscheck` in `review.notes`.
 7. **Write the review.** Use `write_file` to save `review_output_path`:
    - Copy `job_id`, `video_sha256`, `draft_sha256`, `source`, `target` and `duration_ms`
      exactly from `request`.
