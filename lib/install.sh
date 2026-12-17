@@ -332,6 +332,65 @@ install_preflight() {
 }
 
 # ---------------------------------------------------------------------------
+# APT packages
+# ---------------------------------------------------------------------------
+
+# install_pkg_installed PKG: succeed when dpkg reports PKG as installed.
+install_pkg_installed() {
+  local status
+  # shellcheck disable=SC2016  # ${Status} is a dpkg-query format field, not a shell expansion
+  status="$(dpkg-query -W -f='${Status}' "$1" 2>/dev/null)" || return 1
+  [[ "${status}" == "install ok installed" ]]
+}
+
+# install_missing_packages: print missing APT packages, one per line.
+install_missing_packages() {
+  local pkg
+  if ! command -v dpkg-query >/dev/null 2>&1; then
+    log_warn "dpkg-query not found: cannot check APT packages; make sure these are installed: ${INSTALL_APT_PACKAGES[*]}"
+    return 0
+  fi
+  for pkg in "${INSTALL_APT_PACKAGES[@]}"; do
+    install_pkg_installed "${pkg}" || printf '%s\n' "${pkg}"
+  done
+}
+
+# install_apt_mode: how APT can run here: root, sudo (passwordless) or manual.
+install_apt_mode() {
+  if [[ "$(install_euid)" == 0 ]]; then
+    printf 'root\n'
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    printf 'sudo\n'
+  else
+    printf 'manual\n'
+  fi
+}
+
+# install_apt_install PKG...: install packages as root or with `sudo -n`.
+# Without either, print the exact administrator command and fail.
+install_apt_install() {
+  (($#)) || return 0
+  local -a prefix=()
+  local script
+  script="$(printf '%q' "${DOUSUB_ROOT}/install.sh")"
+  case "$(install_apt_mode)" in
+    root) ;;
+    sudo) prefix=(sudo -n) ;;
+    *)
+      die "${E_DEPENDENCY}" "missing APT packages: $*
+  Ask an administrator to run one of these, then rerun 'bash ${script}':
+    sudo bash ${script} --deps-only
+    su -c 'bash ${script} --deps-only'    (as root, on systems without sudo)"
+      ;;
+  esac
+  log_info "installing APT packages: $*"
+  "${prefix[@]}" env DEBIAN_FRONTEND=noninteractive apt-get update >&2 ||
+    die "${E_DEPENDENCY}" "apt-get update failed"
+  "${prefix[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$@" >&2 ||
+    die "${E_DEPENDENCY}" "apt-get install failed for: $*"
+}
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -344,6 +403,12 @@ install_main() {
   install_check_user
   install_preflight
   local -a missing=()
+  mapfile -t missing < <(install_missing_packages)
   install_print_plan "${missing[@]}"
   install_confirm
+  install_apt_install "${missing[@]}"
+  if ((INSTALL_OPT_DEPS_ONLY)); then
+    log_info "dependencies are installed. Now run 'bash $(printf '%q' "${DOUSUB_ROOT}/install.sh")' as your normal user"
+    return 0
+  fi
 }
