@@ -1,2 +1,96 @@
 # shellcheck shell=bash
-# lib/transcribe.sh: placeholder
+# lib/transcribe.sh: whisper-cli invocation and draft normalization.
+#
+# Whisper is a transcription step only: dousub never passes --translate.
+# Raw output (<prefix>.json from -ojf, <prefix>.srt from -osrt) is kept as
+# evidence; transcribe_normalize turns it into millisecond cues on the video
+# timeline and transcribe_build_draft wraps them into draft.json.
+
+# transcribe_whisper_bin: print the whisper-cli to run. Order:
+# $DOUSUB_WHISPER_BIN, $(config_data_dir)/bin/whisper-cli, whisper-cli on PATH.
+transcribe_whisper_bin() {
+  local bin
+  if [[ -n "${DOUSUB_WHISPER_BIN:-}" ]]; then
+    bin="${DOUSUB_WHISPER_BIN}"
+    if [[ "${bin}" == */* ]]; then
+      [[ -f "${bin}" && -x "${bin}" ]] || die "${E_DEPENDENCY}" "DOUSUB_WHISPER_BIN is not executable: ${bin}"
+    else
+      command -v "${bin}" >/dev/null 2>&1 || die "${E_DEPENDENCY}" "DOUSUB_WHISPER_BIN not found on PATH: ${bin}"
+    fi
+    printf '%s\n' "${bin}"
+    return 0
+  fi
+  bin="$(config_data_dir)/bin/whisper-cli"
+  if [[ -f "${bin}" && -x "${bin}" ]]; then
+    printf '%s\n' "${bin}"
+    return 0
+  fi
+  if bin="$(command -v whisper-cli 2>/dev/null)" && [[ -n "${bin}" ]]; then
+    printf '%s\n' "${bin}"
+    return 0
+  fi
+  die "${E_DEPENDENCY}" "whisper-cli not found (run 'dousub install' or set DOUSUB_WHISPER_BIN)"
+}
+
+# transcribe_engine_version: print the whisper.cpp version or 'unknown'.
+transcribe_engine_version() {
+  local bin out ver
+  bin="$(transcribe_whisper_bin)" || exit "$?"
+  out="$("${bin}" --version 2>&1 </dev/null)" || true
+  ver="$(sed -n 's/.*whisper\.cpp version:[[:space:]]*\([^[:space:]]*\).*/\1/p' <<<"${out}" | head -n 1)"
+  printf '%s\n' "${ver:-unknown}"
+}
+
+# transcribe_prompt_for SOURCE: print the initial prompt to pass to Whisper
+# (possibly empty). Uses the effective settings when config_load ran, else
+# the built-in defaults: initial_prompt when set, else zh_initial_prompt for zh.
+transcribe_prompt_for() {
+  local source="$1" settings="${DOUSUB_CFG_JSON:-}"
+  [[ -n "${settings}" ]] || settings="${DOUSUB_DEFAULTS_JSON}"
+  jq -r --arg src "${source}" '
+    if (.initial_prompt // "") != "" then .initial_prompt
+    elif $src == "zh" then (.zh_initial_prompt // "")
+    else "" end
+  ' <<<"${settings}"
+}
+
+# transcribe_run WAV OUT_PREFIX SOURCE MODEL [THREADS=0] [PROMPT]: run
+# whisper-cli and leave OUT_PREFIX.json (-ojf) and OUT_PREFIX.srt (-osrt).
+# Tool output goes to $DOUSUB_TOOL_LOG (or nowhere); stdout stays clean.
+transcribe_run() {
+  local wav="$1" prefix="$2" source="$3" model="$4" threads="${5:-0}" prompt="${6:-}"
+  local bin dir tmplog rc=0 tail_lines
+  [[ -f "${wav}" ]] || die "${E_NOT_FOUND}" "audio not found: ${wav}"
+  [[ -f "${model}" && -r "${model}" ]] || die "${E_DEPENDENCY}" "whisper model not found: ${model} (run 'dousub install' or set DOUSUB_MODEL)"
+  [[ "${source}" =~ ^([a-z]{2,3}|auto)$ ]] || die "${E_USAGE}" "invalid source language: ${source}"
+  is_uint "${threads}" || die "${E_USAGE}" "invalid thread count: ${threads}"
+  bin="$(transcribe_whisper_bin)" || exit "$?"
+
+  local -a args=(-m "${model}" -l "${source}" -f "${wav}" -osrt -ojf -of "${prefix}")
+  if ((threads > 0)); then
+    args+=(-t "${threads}")
+  fi
+  if [[ -n "${prompt}" ]]; then
+    args+=(--prompt "${prompt}")
+  fi
+
+  dir="$(dirname -- "${prefix}")"
+  mkdir -p -- "${dir}"
+  rm -f -- "${prefix}.json" "${prefix}.srt"
+  tmplog="$(mktemp -- "${dir}/.whisper.XXXXXX.log")"
+  log_debug "running ${bin} ${args[*]}"
+  "${bin}" "${args[@]}" </dev/null >"${tmplog}" 2>&1 || rc=$?
+  if [[ -n "${DOUSUB_TOOL_LOG:-}" ]]; then
+    cat -- "${tmplog}" >>"${DOUSUB_TOOL_LOG}"
+  fi
+  tail_lines="$(tail -n 5 -- "${tmplog}" | tr '\n' ' ')"
+  rm -f -- "${tmplog}"
+
+  if ((rc != 0)); then
+    die "${E_GENERAL}" "whisper-cli failed (exit ${rc}): ${tail_lines:-no output}"
+  fi
+  if ! jq -e '.transcription | type == "array"' "${prefix}.json" >/dev/null 2>&1; then
+    die "${E_GENERAL}" "whisper-cli wrote no valid JSON transcript to ${prefix}.json: ${tail_lines:-no output}"
+  fi
+  [[ -f "${prefix}.srt" ]] || die "${E_GENERAL}" "whisper-cli wrote no SRT to ${prefix}.srt: ${tail_lines:-no output}"
+}
