@@ -42,6 +42,10 @@ cd "dousub-${v}"
 bash install.sh
 ```
 
+`sh install.sh` works too: the installer re-runs itself under bash. It only installs on Linux;
+on macOS it stops with exit code 3 and points to the Docker workflow in
+[development.md](development.md) (macOS ships Bash 3.2 and no `flock`).
+
 A minimal Debian system may not have `curl` yet. Install it first (`sudo apt-get install curl`)
 or copy the tarball to the server another way.
 
