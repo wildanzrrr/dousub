@@ -700,3 +700,23 @@ data_dir() {
   run "${HOME}/.local/bin/dousub" --version
   [ "$output" = "dousub ${v}" ]
 }
+
+@test "install.sh started with sh (dash) re-executes itself under bash" {
+  command -v dash >/dev/null || skip "dash not installed"
+  run dash "${DOUSUB_ROOT}/install.sh" --help
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"--deps-only"* ]]
+}
+
+@test "install.sh refuses macOS with a pointer to the Docker workflow" {
+  DOUSUB_UNAME_S=Darwin run bash "${DOUSUB_ROOT}/install.sh" --yes
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"not on macOS"* ]]
+  [[ "$output" == *"docker/run-e2e.sh"* ]]
+}
+
+@test "install.sh refuses other non-Linux systems" {
+  DOUSUB_UNAME_S=FreeBSD run bash "${DOUSUB_ROOT}/install.sh" --yes
+  [ "$status" -eq 3 ]
+  [[ "$output" == *"runs on Linux"* ]]
+}
